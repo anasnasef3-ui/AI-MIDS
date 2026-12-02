@@ -19,7 +19,8 @@ try:
 except ImportError:
     from .face_engine import create_face_analysis, create_ort_session, _app_uses_cuda
 
-DEFAULT_ONNX_FILENAME = "aimids_adaface_ir101_ft.onnx"
+DEFAULT_ONNX_FILENAME = "aimids_adaface_ir101_child_ft.onnx"
+LEGACY_ONNX_FILENAME = "aimids_adaface_ir101_ft.onnx"
 
 
 def resolve_onnx_path(onnx_path=None):
@@ -27,9 +28,8 @@ def resolve_onnx_path(onnx_path=None):
     Resolves the ONNX model path in strict priority order:
       1. Explicit argument `onnx_path` (raises FileNotFoundError if missing)
       2. Environment variable `AIMIDS_ONNX_PATH` (raises FileNotFoundError if missing)
-      3. Arc face/pretrained: Main files/Arc face/pretrained/aimids_adaface_ir101_ft.onnx
-      4. Local Arc face directory: Main files/Arc face/aimids_adaface_ir101_ft.onnx
-      5. Project checkpoints directory: checkpoints/aimids_adaface_ir101_ft.onnx
+      3. Arc face/pretrained, Arc face, or checkpoints for `aimids_adaface_ir101_child_ft.onnx`
+      4. Legacy fallback in those same 3 directories for `aimids_adaface_ir101_ft.onnx`
     Raises FileNotFoundError with clear details if no candidate file exists on disk.
     """
     if onnx_path:
@@ -45,21 +45,20 @@ def resolve_onnx_path(onnx_path=None):
             raise FileNotFoundError(f"AIMIDS_ONNX_PATH is set but file not found: {p}")
         return p
 
-    loc_pretrained = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pretrained", DEFAULT_ONNX_FILENAME)
-    if os.path.isfile(loc_pretrained):
-        return os.path.abspath(loc_pretrained)
+    here = os.path.dirname(os.path.abspath(__file__))
+    searched = []
+    for fname in (DEFAULT_ONNX_FILENAME, LEGACY_ONNX_FILENAME):
+        candidates = [
+            os.path.join(here, "pretrained", fname),
+            os.path.join(here, fname),
+            os.path.abspath(os.path.join(here, "..", "..", "checkpoints", fname)),
+        ]
+        for cand in candidates:
+            abs_c = os.path.abspath(cand)
+            searched.append(abs_c)
+            if os.path.isfile(abs_c):
+                return abs_c
 
-    loc1 = os.path.join(os.path.dirname(os.path.abspath(__file__)), DEFAULT_ONNX_FILENAME)
-    if os.path.isfile(loc1):
-        return os.path.abspath(loc1)
-
-    loc2 = os.path.abspath(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "checkpoints", DEFAULT_ONNX_FILENAME)
-    )
-    if os.path.isfile(loc2):
-        return loc2
-
-    searched = [loc_pretrained, loc1, loc2]
     raise FileNotFoundError(
         f"Fine-tuned AdaFace ONNX model '{DEFAULT_ONNX_FILENAME}' not found. "
         f"Searched locations: {searched}. "

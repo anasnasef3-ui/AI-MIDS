@@ -3,26 +3,29 @@ face_engine_custom.py - Cross-age dual-branch face embedding engine & AS-Norm ut
 
 Combines two complementary backbones under a single SCRFD-10G detector pass:
     - Branch A (512-d): InsightFace antelopev2 (Glint360K ResNet-100, glintr100)
-    - Branch B (512-d): Fine-tuned AdaFace IR-101 ONNX (aimids_adaface_ir101_ft.onnx)
+    - Branch B (512-d): Fine-tuned AdaFace IR-101 ONNX (aimids_adaface_ir101_child_ft.onnx default,
+      falling back to aimids_adaface_ir101_ft.onnx)
 
 For each detected face, the 112x112 chip is aligned once, embedded with optional
 Flip-TTA on both branches, weighted by [sqrt(w_a) * emb_a, sqrt(w_b) * emb_b], and
-L2-normalized into a 1024-d float32 unit vector.
+L2-normalized into a 1024-d float32 unit vector. Also extracts optional estimated
+age (`est_age` via `genderage.onnx`) and masked upper-face vector (`peri_vec`).
 
 Also provides pure-NumPy Adaptive Score Normalization (AS-Norm) helpers for
 cohort-normalized evaluation and FaceStore similarity calibration.
 """
+import os
 import cv2
 import numpy as np
 from insightface.utils import face_align
 
 try:
-    from face_engine import ensure_cuda_dll_paths
+    from face_engine import create_ort_session, ensure_cuda_dll_paths
     from face_engine_antelopev2 import FaceEngineAntelopeV2
     from face_engine_adaface_ft import FaceEngineAdaFaceFT, resolve_onnx_path
     from photo_quality import SMALL_FACE_PX, frontalness
 except ImportError:
-    from .face_engine import ensure_cuda_dll_paths
+    from .face_engine import create_ort_session, ensure_cuda_dll_paths
     from .face_engine_antelopev2 import FaceEngineAntelopeV2
     from .face_engine_adaface_ft import FaceEngineAdaFaceFT, resolve_onnx_path
     from .photo_quality import SMALL_FACE_PX, frontalness
@@ -116,6 +119,22 @@ class FaceEngineCrossAge:
         )
         self.use_gpu = bool(self.antelope.use_gpu or self.adaface.use_gpu)
 
+        self._genderage_sess = None
+        self._genderage_input_name = None
+        self._genderage_output_name = None
+        home_dir = os.path.expanduser(insightface_home)
+        for pack_name in ("antelopev2", "buffalo_l"):
+            ga_path = os.path.join(home_dir, "models", pack_name, "genderage.onnx")
+            if os.path.isfile(ga_path):
+                try:
+                    sess = create_ort_session(ga_path, use_gpu=use_gpu)
+                    self._genderage_sess = sess
+                    self._genderage_input_name = sess.get_inputs()[0].name
+                    self._genderage_output_name = sess.get_outputs()[0].name
+                    break
+                except Exception:
+                    self._genderage_sess = None
+
     @staticmethod
     def _read(src):
         return FaceEngineAntelopeV2._read(src)
@@ -145,6 +164,49 @@ class FaceEngineCrossAge:
         emb2 = self.adaface._embed_chip(aimg_flip)
         return self._l2_normalize(emb1 + emb2)
 
+    def _estimate_age(self, img_for_crop, f):
+        """Estimates apparent age in [0, 100] via InsightFace genderage.onnx, or None if unavailable."""
+        if self._genderage_sess is None:
+            return None
+        try:
+            bbox = f.bbox
+            w = float(bbox[2] - bbox[0])
+            h = float(bbox[3] - bbox[1])
+            cx = float((bbox[0] + bbox[2]) * 0.5)
+            cy = float((bbox[1] + bbox[3]) * 0.5)
+            scale = 96.0 / max(max(w, h) * 1.5, 1e-3)
+            crop, _ = face_align.transform(img_for_crop, (cx, cy), 96, scale, 0.0)
+            blob = cv2.dnn.blobFromImage(crop, 1.0, (96, 96), (0.0, 0.0, 0.0), swapRB=True)
+            out = self._genderage_sess.run(
+                [self._genderage_output_name],
+                {self._genderage_input_name: blob},
+            )[0]
+            pred = np.asarray(out, dtype=np.float32).reshape(-1)
+            if pred.size < 3 or not np.isfinite(pred[2]):
+                return None
+            return float(np.clip(pred[2] * 100.0, 0.0, 100.0))
+        except Exception:
+            return None
+
+    def _embed_periocular(self, aimg):
+        """Computes 1024-d upper-face/periocular vector from aligned chip masked below row 72."""
+        if self.antelope.rec_model is None:
+            return None
+        masked = aimg.copy()
+        masked[72:, :, :] = 128
+        masked_flip = cv2.flip(masked, 1) if self.use_tta else None
+        if not self.use_tta:
+            pa = self._l2_normalize(
+                np.asarray(self.antelope.rec_model.get_feat(masked), dtype=np.float32).reshape(-1)
+            )
+        else:
+            pa1 = np.asarray(self.antelope.rec_model.get_feat(masked), dtype=np.float32).reshape(-1)
+            pa2 = np.asarray(self.antelope.rec_model.get_feat(masked_flip), dtype=np.float32).reshape(-1)
+            pa = self._l2_normalize(pa1 + pa2)
+        pb = self._embed_branch_b(masked, masked_flip)
+        fused = np.concatenate([self._sqrt_wa * pa, self._sqrt_wb * pb]).astype(np.float32)
+        return self._l2_normalize(fused)
+
     def _pack(self, f, pad, img_for_crop):
         aimg = face_align.norm_crop(img_for_crop, landmark=f.kps, image_size=112)
         aimg_flip = cv2.flip(aimg, 1) if self.use_tta else None
@@ -158,6 +220,8 @@ class FaceEngineCrossAge:
         bbox = [float(v) - pad for v in f.bbox]
         kps = (np.asarray(f.kps, dtype=np.float32) - pad).tolist()
         quality = compute_face_quality(aimg, kps, bbox)
+        est_age = self._estimate_age(img_for_crop, f)
+        peri_vec = self._embed_periocular(aimg)
 
         return {
             "embedding": embedding,
@@ -166,6 +230,8 @@ class FaceEngineCrossAge:
             "det_score": float(f.det_score),
             "quality": quality,
             "dim": self.embedding_dim,
+            "est_age": est_age,
+            "peri_vec": peri_vec,
         }
 
     def embed_all(self, src):

@@ -33,13 +33,30 @@ import numpy as np
 import faiss
 
 try:
-    from calibration import CalibrationBundle, compute_bg_zscore, resolve_bundle_path
+    from calibration import (
+        CalibrationBundle,
+        _l2_normalize_vec,
+        compute_bg_zscore,
+        pool_mean_lse,
+        project_subspace,
+        resolve_bundle_path,
+    )
 except ImportError:
     try:
-        from .calibration import CalibrationBundle, compute_bg_zscore, resolve_bundle_path
+        from .calibration import (
+            CalibrationBundle,
+            _l2_normalize_vec,
+            compute_bg_zscore,
+            pool_mean_lse,
+            project_subspace,
+            resolve_bundle_path,
+        )
     except ImportError:
         CalibrationBundle = None
+        _l2_normalize_vec = None
         compute_bg_zscore = None
+        pool_mean_lse = None
+        project_subspace = None
         resolve_bundle_path = None
 
 DIM = 512
@@ -66,7 +83,9 @@ class FaceStore:
                 age INTEGER,
                 embedding BLOB NOT NULL,
                 model TEXT,
-                quality REAL DEFAULT 1.0
+                quality REAL DEFAULT 1.0,
+                est_age REAL,
+                peri_vec BLOB
             );
             CREATE INDEX IF NOT EXISTS faces_person ON faces(person_id);
         """)
@@ -81,18 +100,23 @@ class FaceStore:
         self._calib_indexes = {}     # model -> faiss IndexIDMap (aliased or projected)
         self._calib_centroids = {}   # model -> (person_ids array, centroid matrix)
         self._calib_proj_hashes = {} # model -> proj_hash built into _calib_indexes/_calib_centroids
+        self._v3_cache = {}          # model -> precomputed v3 cross-age gallery state
         self._face_to_person = {}
         self._face_to_model = {}
         self._load()
 
     # ------------------------------------------------------------------ internals
     def _migrate(self):
-        """Adds missing columns (model, quality) to a database created by an older version."""
+        """Adds missing columns (model, quality, est_age, peri_vec) to older databases."""
         cols = [r[1] for r in self.db.execute("PRAGMA table_info(faces)").fetchall()]
         if "model" not in cols:
             self.db.execute("ALTER TABLE faces ADD COLUMN model TEXT")
         if "quality" not in cols:
             self.db.execute("ALTER TABLE faces ADD COLUMN quality REAL DEFAULT 1.0")
+        if "est_age" not in cols:
+            self.db.execute("ALTER TABLE faces ADD COLUMN est_age REAL")
+        if "peri_vec" not in cols:
+            self.db.execute("ALTER TABLE faces ADD COLUMN peri_vec BLOB")
         self.db.execute("UPDATE faces SET model=? WHERE model IS NULL", (UNKNOWN_MODEL,))
         self.db.execute("UPDATE faces SET quality=1.0 WHERE quality IS NULL")
         self.db.commit()
@@ -186,6 +210,7 @@ class FaceStore:
         self._calib_indexes.clear()
         self._calib_centroids.clear()
         self._calib_proj_hashes.clear()
+        self._v3_cache.clear()
         self._face_to_person.clear()
         self._face_to_model.clear()
 
@@ -239,7 +264,17 @@ class FaceStore:
             self.db.commit()
             return cur.lastrowid
 
-    def add_photo(self, person_id, embedding, photo_path=None, age=None, model=UNKNOWN_MODEL, quality=1.0):
+    def add_photo(
+        self,
+        person_id,
+        embedding,
+        photo_path=None,
+        age=None,
+        model=UNKNOWN_MODEL,
+        quality=1.0,
+        est_age=None,
+        peri_vec=None,
+    ):
         with self.lock:
             v = self._norm(embedding, model=model)
             dim = int(v.shape[0])
@@ -248,9 +283,24 @@ class FaceStore:
             q_val = 1.0 if quality is None else float(quality)
             if not np.isfinite(q_val):
                 q_val = 1.0
+            est_age_val = None
+            if est_age is not None:
+                try:
+                    ef = float(est_age)
+                    if np.isfinite(ef):
+                        est_age_val = ef
+                except (TypeError, ValueError):
+                    pass
+            peri_blob = None
+            if peri_vec is not None:
+                p_norm = self._norm(peri_vec, model=model)
+                peri_blob = p_norm.tobytes()
+
             cur = self.db.execute(
-                "INSERT INTO faces(person_id, photo_path, age, embedding, model, quality) VALUES (?,?,?,?,?,?)",
-                (person_id, photo_path, age, v.tobytes(), model, q_val))
+                "INSERT INTO faces(person_id, photo_path, age, embedding, model, quality, est_age, peri_vec) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (person_id, photo_path, age, v.tobytes(), model, q_val, est_age_val, peri_blob),
+            )
             self.db.commit()
             fid = cur.lastrowid
             self._model_dims.setdefault(model, dim)
@@ -258,6 +308,7 @@ class FaceStore:
             self._face_to_person[fid] = person_id
             self._face_to_model[fid] = model
             self._update_centroid(person_id, model)
+            self._v3_cache.pop(model, None)
             if (
                 model in self._calib_face_stats
                 or model in self._calib_cent_stats
@@ -286,6 +337,7 @@ class FaceStore:
             for key in [k for k in self._centroids if k[0] == person_id]:
                 self._centroids.pop(key, None)
             self._invalidate_centroid_cache()
+            self._v3_cache.clear()
             self._remove_person_calib_stats(person_id)
 
     # ------------------------------------------------------------------ calibration
@@ -303,6 +355,7 @@ class FaceStore:
             self._calib_indexes.pop(model, None)
             self._calib_centroids.pop(model, None)
             self._calib_proj_hashes.pop(model, None)
+            self._v3_cache.pop(model, None)
 
     def _get_calibration_bundle(self, model):
         if CalibrationBundle is None or resolve_bundle_path is None:
@@ -670,8 +723,17 @@ class FaceStore:
                     info_by_pid[pid] = (r[0], r[2], r[3], r[4], r[5])
         return info_by_pid
 
-    def search(self, embedding, k=10, min_sim=-1.0, model=UNKNOWN_MODEL,
-               probe_quality=1.0, age_gap=None):
+    def search(
+        self,
+        embedding,
+        k=10,
+        min_sim=-1.0,
+        model=UNKNOWN_MODEL,
+        probe_quality=1.0,
+        age_gap=None,
+        probe_est_age=None,
+        probe_peri_vec=None,
+    ):
         """Ranked people for one engine's vectors only. Pass model=engine.model_name."""
         with self.lock:
             q = self._norm(embedding, model=model)
@@ -679,6 +741,13 @@ class FaceStore:
             if k <= 0 or index is None or index.ntotal == 0:
                 return []
             if self.calibrated_ready(model):
+                bundle = self._get_calibration_bundle(model)
+                if getattr(bundle, "crossage_v3", None) is not None and int(bundle.dim) == int(q.shape[0]):
+                    return self._search_calibrated_v3(
+                        q, bundle, k=k, min_sim=min_sim, model=model,
+                        probe_quality=probe_quality, age_gap=age_gap,
+                        probe_est_age=probe_est_age, probe_peri_vec=probe_peri_vec,
+                    )
                 return self._search_calibrated(
                     q, index, k=k, min_sim=min_sim, model=model,
                     probe_quality=probe_quality, age_gap=age_gap,
@@ -921,6 +990,347 @@ class FaceStore:
             llr_val = c["best_llr"]
             tier = bundle.openset.classify(llr_val, n_gallery)
             p_nonmate = bundle.openset.p_nonmate(llr_val, n_gallery)
+            match_prob = bundle.qmf.predict_prob(llr_val)
+            cand_z_bg = None if mu_bg is None else round(float((llr_val - mu_bg) / sigma_bg), 3)
+            flags = list(top1_flags) if rank_idx == 0 and c["_is_rank0"] else []
+            if c["eff_q_min"] < 0.55:
+                flags.append("low_quality")
+
+            result.append({
+                "face_id": fid,
+                "person_id": pid,
+                "name": name,
+                "notes": notes,
+                "similarity": c["similarity"],
+                "match_source": c["match_source"],
+                "centroid_similarity": c["centroid_similarity"],
+                "best_photo_similarity": c["best_photo_similarity"],
+                "raw_centroid_similarity": c["raw_centroid_similarity"],
+                "raw_best_photo_similarity": c["raw_best_photo_similarity"],
+                "tier": tier,
+                "calibrated_llr": round(float(llr_val), 4),
+                "match_prob": round(float(match_prob), 4),
+                "p_nonmate": round(float(p_nonmate), 6),
+                "z_bg": cand_z_bg,
+                "margin_12": None if margin_12 is None else round(float(margin_12), 4),
+                "advisory_flags": flags,
+                "photo_path": path,
+                "age": age,
+            })
+        return result
+
+    def _ensure_v3_state(self, model, bundle):
+        """Lazily builds per-person & per-face matrices and cohort stats for Wave 2/3 v3 search."""
+        cached = self._v3_cache.get(model)
+        v3 = bundle.crossage_v3
+        if cached is not None and cached.get("bundle_id") == id(bundle):
+            return cached
+
+        rows = self.db.execute(
+            "SELECT id, person_id, age, embedding, quality, est_age, peri_vec "
+            "FROM faces WHERE model=? ORDER BY id",
+            (model,),
+        ).fetchall()
+        if not rows:
+            empty_state = {"bundle_id": id(bundle), "n_gal": 0}
+            self._v3_cache[model] = empty_state
+            return empty_state
+
+        dim_a = v3.dim_a
+        total_dim = v3.total_dim
+        fids = np.array([r[0] for r in rows], dtype=np.int64)
+        pids_raw = [int(r[1]) for r in rows]
+        ages_raw = [r[2] for r in rows]
+        raw_vecs = np.stack([np.frombuffer(r[3], dtype=np.float32) for r in rows]).astype(np.float32)
+        f_quals = np.array(
+            [
+                min(max(1.0 if r[4] is None or not np.isfinite(r[4]) else float(r[4]), 0.25), 1.0)
+                for r in rows
+            ],
+            dtype=np.float32,
+        )
+        est_ages = [
+            float(r[5]) if (r[5] is not None and np.isfinite(float(r[5]))) else np.nan
+            for r in rows
+        ]
+        peri_blobs = [r[6] for r in rows]
+
+        fb_a = v3.tf_a.apply(raw_vecs[:, :dim_a])
+        fb_b = v3.tf_b.apply(raw_vecs[:, dim_a:])
+        f_cl = bundle.apply_subspace(raw_vecs)
+
+        by_pid = {}
+        for row_i, pid_val in enumerate(pids_raw):
+            by_pid.setdefault(pid_val, []).append(row_i)
+        cent_pids = sorted(by_pid.keys())
+        pid_to_idx = {pid_val: p_idx for p_idx, pid_val in enumerate(cent_pids)}
+        f_pid_idx = np.array([pid_to_idx[p] for p in pids_raw], dtype=np.int64)
+
+        n_gal = len(cent_pids)
+        cent_a = np.empty((n_gal, dim_a), dtype=np.float32)
+        cent_b = np.empty((n_gal, v3.dim_b), dtype=np.float32)
+        cent_cl = np.empty((n_gal, total_dim), dtype=np.float32)
+        cent_peri = np.zeros((n_gal, total_dim), dtype=np.float32)
+        has_peri = np.zeros(n_gal, dtype=bool)
+        c_quals = np.empty(n_gal, dtype=np.float32)
+        gal_raw_emb = np.empty((n_gal, total_dim), dtype=np.float32)
+        gal_est_age = np.empty(n_gal, dtype=np.float64)
+        known_age_min = np.full(n_gal, np.nan, dtype=np.float64)
+
+        for p_idx, pid_val in enumerate(cent_pids):
+            idxs = by_pid[pid_val]
+            p_ages = [ages_raw[i] for i in idxs]
+            p_quals = [float(f_quals[i]) for i in idxs]
+            cent_a[p_idx] = self._compute_weighted_centroid(fb_a[idxs], p_ages, p_quals)
+            cent_b[p_idx] = self._compute_weighted_centroid(fb_b[idxs], p_ages, p_quals)
+            cent_cl[p_idx] = self._compute_weighted_centroid(f_cl[idxs], p_ages, p_quals)
+            c_quals[p_idx] = max(p_quals)
+
+            mean_raw = np.mean(raw_vecs[idxs], axis=0)
+            gal_raw_emb[p_idx] = _l2_normalize_vec(mean_raw)
+            finite_ea = [est_ages[i] for i in idxs if np.isfinite(est_ages[i])]
+            gal_est_age[p_idx] = float(np.mean(finite_ea)) if finite_ea else np.nan
+            kn_ages = [float(a) for a in p_ages if a is not None]
+            if kn_ages:
+                known_age_min[p_idx] = min(kn_ages)
+
+            peri_rows, peri_ages, peri_quals = [], [], []
+            for i in idxs:
+                blob = peri_blobs[i]
+                if blob is not None:
+                    pv = np.frombuffer(blob, dtype=np.float32)
+                    if pv.shape[0] == total_dim:
+                        peri_rows.append(pv)
+                        peri_ages.append(ages_raw[i])
+                        peri_quals.append(float(f_quals[i]))
+            if peri_rows:
+                vp = project_subspace(np.stack(peri_rows).astype(np.float32), v3.peri_proj_basis)
+                cent_peri[p_idx] = self._compute_weighted_centroid(vp, peri_ages, peri_quals)
+                has_peri[p_idx] = True
+
+        p_vis = v3.child_detector.predict_prob(gal_raw_emb, gal_est_age)
+        has_kn = np.isfinite(known_age_min)
+        p_child_gal = np.where(has_kn, np.where(known_age_min < 15.0, 1.0, 0.0), p_vis)
+
+        ca_mu, ca_sig = v3.asnorm_a.enroll_stats(cent_a)
+        fa_mu, fa_sig = v3.asnorm_a.enroll_stats(fb_a)
+        cb_mu, cb_sig = v3.asnorm_b.enroll_stats(cent_b)
+        fb_mu, fb_sig = v3.asnorm_b.enroll_stats(fb_b)
+        ccl_mu, ccl_sig = bundle.asnorm.enroll_stats(cent_cl)
+        fcl_mu, fcl_sig = bundle.asnorm.enroll_stats(f_cl)
+
+        peri_mu = np.zeros(n_gal, dtype=np.float32)
+        peri_sig = np.ones(n_gal, dtype=np.float32)
+        if np.any(has_peri):
+            pm, ps = v3.peri_asnorm.enroll_stats(cent_peri[has_peri])
+            peri_mu[has_peri] = pm
+            peri_sig[has_peri] = ps
+
+        state = {
+            "bundle_id": id(bundle),
+            "n_gal": n_gal,
+            "cent_pids": np.array(cent_pids, dtype=np.int64),
+            "fids": fids,
+            "f_pid_idx": f_pid_idx,
+            "f_quals": f_quals,
+            "c_quals": c_quals,
+            "cent_a": cent_a,
+            "cent_b": cent_b,
+            "cent_cl": cent_cl,
+            "fb_a": fb_a,
+            "fb_b": fb_b,
+            "f_cl": f_cl,
+            "cent_peri": cent_peri,
+            "has_peri": has_peri,
+            "p_child_gal": p_child_gal,
+            "ca_mu": ca_mu,
+            "ca_sig": ca_sig,
+            "fa_mu": fa_mu,
+            "fa_sig": fa_sig,
+            "cb_mu": cb_mu,
+            "cb_sig": cb_sig,
+            "fb_mu": fb_mu,
+            "fb_sig": fb_sig,
+            "ccl_mu": ccl_mu,
+            "ccl_sig": ccl_sig,
+            "fcl_mu": fcl_mu,
+            "fcl_sig": fcl_sig,
+            "peri_mu": peri_mu,
+            "peri_sig": peri_sig,
+        }
+        self._v3_cache[model] = state
+        return state
+
+    def _search_calibrated_v3(
+        self,
+        q,
+        bundle,
+        k=10,
+        min_sim=-1.0,
+        model=UNKNOWN_MODEL,
+        probe_quality=1.0,
+        age_gap=None,
+        probe_est_age=None,
+        probe_peri_vec=None,
+    ):
+        """Wave 2/3 Fast No-EMD dual-branch child-gated cross-age calibrated search."""
+        state = self._ensure_v3_state(model, bundle)
+        n_gal = state["n_gal"]
+        if n_gal == 0:
+            return []
+
+        v3 = bundle.crossage_v3
+        dim_a = v3.dim_a
+        q_probe = float(
+            np.clip(1.0 if probe_quality is None or not np.isfinite(probe_quality) else float(probe_quality), 0.25, 1.0)
+        )
+
+        qa_t = v3.tf_a.apply(q[:dim_a])
+        qb_t = v3.tf_b.apply(q[dim_a:])
+        qcl_t = bundle.apply_subspace(q[None, :])[0]
+        p_cq = float(v3.child_detector.predict_prob(q, probe_est_age))
+
+        qmc = np.minimum(q_probe, state["c_quals"]).astype(np.float64)
+        qmf = np.minimum(q_probe, state["f_quals"]).astype(np.float64)
+
+        rca = (state["cent_a"] @ qa_t).astype(np.float64)
+        rfa = (state["fb_a"] @ qa_t).astype(np.float64)
+        psa = v3.asnorm_a.probe_stats(qa_t)
+        zca = v3.asnorm_a.score_batch(
+            qa_t, cand_mu=state["ca_mu"], cand_sigma=state["ca_sig"], raw_sims=rca, probe_stats=psa
+        )
+        zfa = v3.asnorm_a.score_batch(
+            qa_t, cand_mu=state["fa_mu"], cand_sigma=state["fa_sig"], raw_sims=rfa, probe_stats=psa
+        )
+
+        rcb = (state["cent_b"] @ qb_t).astype(np.float64)
+        rfb = (state["fb_b"] @ qb_t).astype(np.float64)
+        psb = v3.asnorm_b.probe_stats(qb_t)
+        zcb = v3.asnorm_b.score_batch(
+            qb_t, cand_mu=state["cb_mu"], cand_sigma=state["cb_sig"], raw_sims=rcb, probe_stats=psb
+        )
+        zfb = v3.asnorm_b.score_batch(
+            qb_t, cand_mu=state["fb_mu"], cand_sigma=state["fb_sig"], raw_sims=rfb, probe_stats=psb
+        )
+
+        llr_c_x = v3.bosaris.predict_llr([zca, zcb], [rca, rcb], q_min=qmc)
+        llr_f_x = v3.bosaris.predict_llr([zfa, zfb], [rfa, rfb], q_min=qmf)
+
+        f_pid_idx = state["f_pid_idx"]
+        S_x = pool_mean_lse(llr_c_x, llr_f_x, f_pid_idx, n_gal, beta=v3.lse_beta, alpha=v3.lse_alpha)
+
+        rccl = (state["cent_cl"] @ qcl_t).astype(np.float64)
+        rfcl = (state["f_cl"] @ qcl_t).astype(np.float64)
+        pscl = bundle.asnorm.probe_stats(qcl_t)
+        zccl = bundle.asnorm.score_batch(
+            qcl_t, cand_mu=state["ccl_mu"], cand_sigma=state["ccl_sig"], raw_sims=rccl, probe_stats=pscl
+        ).astype(np.float64)
+        zfcl = bundle.asnorm.score_batch(
+            qcl_t, cand_mu=state["fcl_mu"], cand_sigma=state["fcl_sig"], raw_sims=rfcl, probe_stats=pscl
+        ).astype(np.float64)
+        llr_c_cl = bundle.qmf.predict_llr(zccl, rccl, q_min=qmc, age_gap=age_gap)
+        llr_f_cl = bundle.qmf.predict_llr(zfcl, rfcl, q_min=qmf, age_gap=age_gap)
+        S_c = pool_mean_lse(llr_c_cl, llr_f_cl, f_pid_idx, n_gal, beta=v3.lse_beta, alpha=v3.lse_alpha)
+
+        px = (1.0 - p_cq) * state["p_child_gal"]
+        S = (1.0 - px) * S_c + px * S_x
+        if v3.gap_gamma > 0.0:
+            S = S + v3.gap_gamma * np.maximum(0.0, S - v3.s0_nonmate) * px
+
+        if v3.w_peri > 0.0 and probe_peri_vec is not None and np.any(state["has_peri"]):
+            qp_norm = self._norm(probe_peri_vec, model=model)
+            qp_t = project_subspace(qp_norm[None, :], v3.peri_proj_basis)[0]
+            kk = min(v3.peri_top_k, n_gal)
+            cols = np.argpartition(S, -kk)[-kk:]
+            valid_cols = cols[state["has_peri"][cols]]
+            if valid_cols.size > 0:
+                psp = v3.peri_asnorm.probe_stats(qp_t)
+                raw_p = (state["cent_peri"][valid_cols] @ qp_t).astype(np.float64)
+                zp_sub = v3.peri_asnorm.score_batch(
+                    qp_t,
+                    cand_mu=state["peri_mu"][valid_cols],
+                    cand_sigma=state["peri_sig"][valid_cols],
+                    raw_sims=raw_p,
+                    probe_stats=psp,
+                )
+                delta = v3.w_peri * px[valid_cols] * (zp_sub - float(np.median(zp_sub)))
+                mask_out = np.ones(n_gal, dtype=bool)
+                mask_out[cols] = False
+                floor_top = float(np.max(S[mask_out])) + 1e-4 if np.any(mask_out) else -1e9
+                S[valid_cols] = np.maximum(S[valid_cols] + delta, floor_top)
+
+        order = np.argsort(S)[::-1]
+        bg_info = compute_bg_zscore(S[order[:50]])
+        mu_bg = bg_info["mu_bg"]
+        sigma_bg = bg_info["sigma_bg"]
+        margin_12 = bg_info["margin_12"]
+        top1_flags = list(bg_info["advisory_flags"])
+
+        # Per-person centroid & best-photo metadata aligned to blended LLR
+        c_llr_blended = (1.0 - px) * llr_c_cl + px * llr_c_x
+        px_f = px[f_pid_idx]
+        f_llr_blended = (1.0 - px_f) * llr_f_cl + px_f * llr_f_x
+        best_face_pos = {}
+        fids_arr = state["fids"]
+        for face_pos, (p_idx, fl_val) in enumerate(zip(f_pid_idx.tolist(), f_llr_blended.tolist())):
+            prev_pos = best_face_pos.get(p_idx)
+            if prev_pos is None or fl_val > prev_pos[0]:
+                best_face_pos[p_idx] = (fl_val, int(fids_arr[face_pos]), face_pos)
+
+        cent_pids = state["cent_pids"]
+        top_k = []
+        for rank_idx, p_idx in enumerate(order.tolist()):
+            best_llr = float(S[p_idx])
+            cal_sim = round(float(bundle.qmf.llr_to_cosine(best_llr)), 4)
+            if cal_sim < min_sim:
+                break
+            c_val = float(c_llr_blended[p_idx])
+            best_f = best_face_pos.get(p_idx)
+            if best_f is not None:
+                p_val, best_fid, face_pos = best_f
+                raw_photo_sim = round(float(rfcl[face_pos]), 4)
+                cal_photo_cos = round(float(bundle.qmf.llr_to_cosine(p_val)), 4)
+                f_q_val = float(state["f_quals"][face_pos])
+            else:
+                p_val, best_fid, raw_photo_sim, cal_photo_cos, f_q_val = None, None, None, None, 1.0
+
+            c_q_val = float(state["c_quals"][p_idx])
+            if p_val is None or c_val >= p_val:
+                match_source = "centroid"
+                eff_q_min = min(q_probe, c_q_val)
+            else:
+                match_source = "photo"
+                eff_q_min = min(q_probe, f_q_val)
+
+            top_k.append({
+                "person_id": int(cent_pids[p_idx]),
+                "best_llr": best_llr,
+                "similarity": cal_sim,
+                "match_source": match_source,
+                "centroid_similarity": round(float(bundle.qmf.llr_to_cosine(c_val)), 4),
+                "best_photo_similarity": cal_photo_cos,
+                "raw_centroid_similarity": round(float(rccl[p_idx]), 4),
+                "raw_best_photo_similarity": raw_photo_sim,
+                "eff_q_min": eff_q_min,
+                "faiss_fid": best_fid,
+                "_is_rank0": rank_idx == 0,
+            })
+            if len(top_k) >= k:
+                break
+
+        if not top_k:
+            return []
+
+        info_by_pid = self._fetch_person_info(top_k, model)
+        result = []
+        for rank_idx, c in enumerate(top_k):
+            pid = c["person_id"]
+            if pid not in info_by_pid:
+                continue
+            fid, path, age, name, notes = info_by_pid[pid]
+            llr_val = c["best_llr"]
+            tier = bundle.openset.classify(llr_val, n_gal)
+            p_nonmate = bundle.openset.p_nonmate(llr_val, n_gal)
             match_prob = bundle.qmf.predict_prob(llr_val)
             cand_z_bg = None if mu_bg is None else round(float((llr_val - mu_bg) / sigma_bg), 3)
             flags = list(top1_flags) if rank_idx == 0 and c["_is_rank0"] else []

@@ -34,6 +34,7 @@ from scipy.stats import genpareto
 
 
 SCHEMA_VERSION = 2
+SCHEMA_VERSION_V3 = 3
 DEFAULT_TOP_K = 200
 DEFAULT_STD_FLOOR = 0.05
 DEFAULT_PRIOR_PI = 0.5
@@ -61,6 +62,20 @@ def _l2_normalize_rows(mat: np.ndarray) -> np.ndarray:
     if float(np.max(np.abs(norms - 1.0))) < 1e-6:
         return arr.astype(np.float32)
     return (arr / norms).astype(np.float32)
+
+
+def _safe_l2_normalize_rows(mat: np.ndarray) -> np.ndarray:
+    """L2-normalizes finite rows; preserves all-zero branch slices safely as zero."""
+    arr = np.asarray(mat, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    if arr.shape[0] == 0:
+        return arr.astype(np.float32)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("invalid embedding matrix (non-finite entries)")
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    safe = np.where(norms >= 1e-12, norms, 1.0)
+    return np.where(norms >= 1e-12, arr / safe, 0.0).astype(np.float32)
 
 
 def compute_cohort_hash(cohort_vecs: np.ndarray) -> str:
@@ -320,6 +335,458 @@ class ExternalCohortASNorm:
         z_p = (raw_arr - mu_p) / sigma_p
         z_c = (raw_arr - mu_e.astype(np.float64)) / np.maximum(sigma_e.astype(np.float64), self.std_floor)
         return (0.5 * (z_p + z_c)).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Layer 1b: Wave 2/3 Cross-Age v3 Components (LEACE+rSVD5, Unclamped AS-Norm,
+#           Multi-Branch BOSARIS+QMag, ChildDetector, 1/M Mean-LSE)
+# ---------------------------------------------------------------------------
+
+
+class WeightedASNormScorer(ExternalCohortASNorm):
+    """
+    External cohort AS-Norm supporting weighted probe/enrollment asymmetry (alpha_e)
+    and full float64 precision for multi-branch BOSARIS LLR fusion.
+    """
+
+    def __init__(
+        self,
+        cohort_vecs: np.ndarray,
+        top_k: int = 40,
+        std_floor: float = 0.02,
+        alpha_e: float = 0.8,
+        cohort_hash: Optional[str] = None,
+    ):
+        super().__init__(
+            cohort_vecs=cohort_vecs,
+            top_k=top_k,
+            std_floor=std_floor,
+            cohort_hash=cohort_hash,
+        )
+        self.alpha_e = float(np.clip(alpha_e, 0.0, 1.0))
+
+    def score_batch(
+        self,
+        q: np.ndarray,
+        cand_vecs: Optional[np.ndarray] = None,
+        cand_mu: Optional[np.ndarray] = None,
+        cand_sigma: Optional[np.ndarray] = None,
+        raw_sims: Optional[np.ndarray] = None,
+        probe_stats: Optional[Tuple[float, float]] = None,
+    ) -> np.ndarray:
+        if raw_sims is None:
+            if cand_vecs is None:
+                raise ValueError("Either raw_sims or cand_vecs must be provided")
+            q_norm = _l2_normalize_vec(q)
+            c_norm = _l2_normalize_rows(cand_vecs)
+            if c_norm.shape[0] == 0:
+                return np.empty((0,), dtype=np.float64)
+            if c_norm.shape[1] != self.dim or q_norm.shape[0] != self.dim:
+                raise ValueError(f"Dimension mismatch with cohort dim {self.dim}")
+            raw_arr = (c_norm @ q_norm).astype(np.float64)
+        else:
+            raw_arr = np.asarray(raw_sims, dtype=np.float64).reshape(-1)
+            if raw_arr.size == 0:
+                return np.empty((0,), dtype=np.float64)
+
+        if cand_mu is None or cand_sigma is None:
+            if cand_vecs is None:
+                raise ValueError("Either (cand_mu, cand_sigma) or cand_vecs must be provided")
+            mu_e, sigma_e = self.enroll_stats(cand_vecs)
+        else:
+            mu_e = np.asarray(cand_mu, dtype=np.float64).reshape(-1)
+            sigma_e = np.asarray(cand_sigma, dtype=np.float64).reshape(-1)
+
+        if mu_e.shape[0] != raw_arr.shape[0] or sigma_e.shape[0] != raw_arr.shape[0]:
+            raise ValueError(
+                f"Candidate count mismatch: raw_sims={raw_arr.shape[0]}, "
+                f"cand_mu={mu_e.shape[0]}, cand_sigma={sigma_e.shape[0]}"
+            )
+
+        if probe_stats is None:
+            mu_p, sigma_p = self.probe_stats(q)
+        else:
+            mu_p, sigma_p = float(probe_stats[0]), max(float(probe_stats[1]), self.std_floor)
+
+        z_p = (raw_arr - mu_p) / sigma_p
+        z_c = (raw_arr - mu_e.astype(np.float64)) / np.maximum(sigma_e.astype(np.float64), self.std_floor)
+        return ((1.0 - self.alpha_e) * z_p + self.alpha_e * z_c).astype(np.float64)
+
+    def score_1to1(self, A: np.ndarray, B: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Returns (z_scores, raw_sims) in float64 for aligned 1:1 pairs (N, D) x (N, D)."""
+        a_norm = _l2_normalize_rows(A)
+        b_norm = _l2_normalize_rows(B)
+        raw = np.clip(np.sum(a_norm * b_norm, axis=1), -1.0, 1.0).astype(np.float64)
+        mu_a, sig_a = self.enroll_stats(a_norm)
+        mu_b, sig_b = self.enroll_stats(b_norm)
+        z_a = (raw - mu_a.astype(np.float64)) / np.maximum(sig_a.astype(np.float64), self.std_floor)
+        z_b = (raw - mu_b.astype(np.float64)) / np.maximum(sig_b.astype(np.float64), self.std_floor)
+        return ((1.0 - self.alpha_e) * z_a + self.alpha_e * z_b).astype(np.float64), raw
+
+
+class LeaceSubspaceTransform:
+    """
+    LEACE age-concept erasure followed by optional orthogonal residual SVD projection.
+    Transforms L2-normalized vectors via: B = norm(norm(V) @ M + bias), then projects out proj_basis.
+    """
+
+    def __init__(
+        self,
+        M: np.ndarray,
+        bias: np.ndarray,
+        proj_basis: Optional[np.ndarray] = None,
+    ):
+        m_arr = np.asarray(M, dtype=np.float32)
+        b_arr = np.asarray(bias, dtype=np.float32).reshape(-1)
+        if m_arr.ndim != 2 or m_arr.shape[0] != m_arr.shape[1] or m_arr.shape[0] != b_arr.shape[0]:
+            raise ValueError(f"M {m_arr.shape} and bias {b_arr.shape} shapes are incompatible")
+        self.M = np.ascontiguousarray(m_arr)
+        self.bias = np.ascontiguousarray(b_arr)
+        self.dim = int(b_arr.shape[0])
+        if proj_basis is not None and np.asarray(proj_basis).size > 0:
+            pb = np.asarray(proj_basis, dtype=np.float32)
+            if pb.ndim == 1:
+                pb = pb.reshape(1, -1)
+            if pb.ndim != 2 or pb.shape[1] != self.dim:
+                raise ValueError(f"proj_basis shape {pb.shape} incompatible with dim {self.dim}")
+            self.proj_basis = np.ascontiguousarray(_l2_normalize_rows(pb))
+        else:
+            self.proj_basis = None
+
+    def apply(self, vecs: np.ndarray) -> np.ndarray:
+        """Applies LEACE + residual subspace projection to 1D (D,) or 2D (N, D) vectors."""
+        arr = np.asarray(vecs, dtype=np.float32)
+        is_1d = arr.ndim == 1
+        if is_1d:
+            a = _safe_l2_normalize_rows(arr.reshape(1, -1))
+        else:
+            if arr.shape[0] == 0:
+                return arr.astype(np.float32)
+            a = _safe_l2_normalize_rows(arr)
+        if a.shape[1] != self.dim:
+            raise ValueError(f"Embedding dim ({a.shape[1]}) != transform dim ({self.dim})")
+        b = _safe_l2_normalize_rows(a @ self.M + self.bias)
+        if self.proj_basis is not None:
+            b = project_subspace(b, self.proj_basis)
+        return b[0] if is_1d else b
+
+    @classmethod
+    def fit(
+        cls,
+        train_vecs: np.ndarray,
+        is_young: Sequence[bool],
+        identities: Optional[Sequence[str]] = None,
+        shrink: float = 0.15,
+        resid_svd_k: int = 5,
+    ) -> "LeaceSubspaceTransform":
+        """Fits shrunk LEACE age-concept eraser and optional top-k residual age SVD basis."""
+        X = _l2_normalize_rows(np.asarray(train_vecs, dtype=np.float32)).astype(np.float64)
+        z = np.asarray(is_young, dtype=np.float64).reshape(-1, 1)
+        if X.shape[0] != z.shape[0]:
+            raise ValueError("train_vecs and is_young must have equal length")
+        mu_X = np.mean(X, axis=0, keepdims=True)
+        Xc = X - mu_X
+        zc = z - np.mean(z, axis=0, keepdims=True)
+        n, D = X.shape
+
+        sig_xx = (Xc.T @ Xc) / max(1, n)
+        tr = float(np.trace(sig_xx)) / D
+        sig_xx_reg = (1.0 - float(shrink)) * sig_xx + float(shrink) * tr * np.eye(D, dtype=np.float64)
+        sig_xz = (Xc.T @ zc) / max(1, n)
+
+        evals, evecs = np.linalg.eigh(sig_xx_reg)
+        evals = np.maximum(evals, 1e-8)
+        W = (evecs * (evals ** -0.5)) @ evecs.T
+        W_pinv = (evecs * (evals ** 0.5)) @ evecs.T
+        u = W @ sig_xz
+        u_norm2 = float(np.sum(u * u))
+        if u_norm2 > 1e-12:
+            P = (u @ u.T) / u_norm2
+            M_erase = np.eye(D, dtype=np.float64) - (W_pinv @ P @ W)
+        else:
+            M_erase = np.eye(D, dtype=np.float64)
+
+        M32 = M_erase.T.astype(np.float32)
+        bias32 = (mu_X @ (np.eye(D) - M_erase.T)).reshape(-1).astype(np.float32)
+
+        proj_basis = None
+        if int(resid_svd_k) > 0 and identities is not None:
+            X_leace = _l2_normalize_rows(X.astype(np.float32) @ M32 + bias32)
+            proj_basis = compute_age_subspace_basis(
+                X_leace, identities, is_young, n_components=int(resid_svd_k)
+            )
+        return cls(M=M32, bias=bias32, proj_basis=proj_basis)
+
+
+class MultiBranchBosarisQMag:
+    """
+    BOSARIS prior-weighted logistic LLR combiner across N branches + QMag interaction:
+    Features for N=2: [z_a, z_b, r_a, r_b, q_min, z_mean * q_min].
+    """
+
+    def __init__(self, weights: Sequence[float], bias: float, n_branches: int = 2):
+        w = np.asarray(weights, dtype=np.float64).reshape(-1)
+        nb = int(n_branches)
+        expected = 2 * nb + 2
+        if nb < 1 or w.shape[0] != expected:
+            raise ValueError(f"MultiBranchBosarisQMag(n_branches={nb}) expects {expected} weights, got {w.shape[0]}")
+        self.n_branches = nb
+        self.weights = w
+        self.bias = float(bias)
+
+    def _build_X(
+        self,
+        z_list: Sequence[Union[float, np.ndarray]],
+        r_list: Sequence[Union[float, np.ndarray]],
+        q_min: Union[float, np.ndarray] = 1.0,
+    ) -> Tuple[np.ndarray, bool]:
+        if len(z_list) != self.n_branches or len(r_list) != self.n_branches:
+            raise ValueError(f"Expected {self.n_branches} branches, got z={len(z_list)}, r={len(r_list)}")
+        is_scalar = (
+            all(np.ndim(z) == 0 for z in z_list)
+            and all(np.ndim(r) == 0 for r in r_list)
+            and np.ndim(q_min) == 0
+        )
+        z_arrs = [np.asarray(z, dtype=np.float64).reshape(-1) for z in z_list]
+        r_arrs = [np.asarray(r, dtype=np.float64).reshape(-1) for r in r_list]
+        n = z_arrs[0].shape[0]
+        for idx, (za, ra) in enumerate(zip(z_arrs, r_arrs)):
+            if za.shape[0] != n or ra.shape[0] != n:
+                raise ValueError(f"Branch {idx} length mismatch against N={n}")
+
+        q_arr = np.asarray(q_min, dtype=np.float64).reshape(-1)
+        if q_arr.size == 1:
+            q_arr = np.full(n, float(q_arr[0]), dtype=np.float64)
+        elif q_arr.shape[0] != n:
+            raise ValueError(f"q_min length ({q_arr.shape[0]}) != N ({n})")
+        q_mc = np.where(np.isfinite(q_arr), np.clip(q_arr, MIN_QUALITY, MAX_QUALITY), 1.0)
+        z_mean = sum(z_arrs) / float(self.n_branches)
+        X = np.column_stack(z_arrs + r_arrs + [q_mc, z_mean * q_mc])
+        return X, is_scalar
+
+    def predict_llr(
+        self,
+        z_list: Sequence[Union[float, np.ndarray]],
+        r_list: Sequence[Union[float, np.ndarray]],
+        q_min: Union[float, np.ndarray] = 1.0,
+    ) -> Union[float, np.ndarray]:
+        X, is_scalar = self._build_X(z_list, r_list, q_min=q_min)
+        llr = X @ self.weights + self.bias
+        return float(llr[0]) if is_scalar else llr
+
+    @classmethod
+    def fit(
+        cls,
+        z_list: Sequence[np.ndarray],
+        r_list: Sequence[np.ndarray],
+        labels: np.ndarray,
+        q_min: Union[float, np.ndarray] = 1.0,
+        l2_reg: float = 1e-2,
+    ) -> "MultiBranchBosarisQMag":
+        nb = len(z_list)
+        y = np.asarray(labels, dtype=np.int32).reshape(-1)
+        n_pos = int(np.sum(y == 1))
+        n_neg = int(np.sum(y == 0))
+        if n_pos == 0 or n_neg == 0:
+            raise ValueError("MultiBranchBosarisQMag.fit requires positive and negative trials")
+
+        tmp = cls(weights=np.zeros(2 * nb + 2, dtype=np.float64), bias=0.0, n_branches=nb)
+        X, _ = tmp._build_X(z_list, r_list, q_min=q_min)
+        sw = np.where(y == 1, 0.5 / float(n_pos), 0.5 / float(n_neg))
+        means = np.mean(X, axis=0)
+        stds = np.maximum(np.std(X, axis=0), 1e-3)
+        Xs = (X - means) / stds
+        d = X.shape[1]
+        reg = max(float(l2_reg), 0.0)
+
+        def _obj(theta: np.ndarray) -> Tuple[float, np.ndarray]:
+            w, b = theta[:-1], theta[-1]
+            lg = Xs @ w + b
+            loss = float(np.sum(sw * (np.logaddexp(0.0, lg) - y * lg))) + 0.5 * reg * float(np.sum(w * w))
+            diff = sw * (expit(lg) - y)
+            return loss, np.concatenate([(Xs.T @ diff) + reg * w, [float(np.sum(diff))]])
+
+        x0 = np.zeros(d + 1, dtype=np.float64)
+        x0[:nb] = 1.0
+        x0[-1] = -1.0
+        bounds = [(1e-3, None)] * nb + [(0.0, None)] * nb + [(None, None), (None, None), (None, None)]
+        res = minimize(_obj, x0, jac=True, method="L-BFGS-B", bounds=bounds)
+        ws, bs = res.x[:-1], float(res.x[-1])
+        w_orig = ws / stds
+        b_orig = bs - float(np.sum(w_orig * means))
+        return cls(weights=w_orig, bias=b_orig, n_branches=nb)
+
+
+class ChildDetector:
+    """
+    L2-regularized logistic p_child(emb_D, est_age) classifier.
+    When est_age is None or NaN, uses mu_a so the standardized age feature evaluates to 0.0.
+    """
+
+    def __init__(self, weights: np.ndarray, bias: float, mu_a: float, sd_a: float):
+        w = np.asarray(weights, dtype=np.float64).reshape(-1)
+        if w.shape[0] < 2:
+            raise ValueError(f"ChildDetector expects at least 2 weights (emb + age), got {w.shape[0]}")
+        self.weights = w
+        self.dim = int(w.shape[0] - 1)
+        self.bias = float(bias)
+        self.mu_a = float(mu_a)
+        self.sd_a = max(float(sd_a), 1.0)
+
+    @classmethod
+    def fit(
+        cls,
+        emb: np.ndarray,
+        est_age: np.ndarray,
+        is_young: Sequence[bool],
+        l2_reg: float = 0.05,
+    ) -> "ChildDetector":
+        vecs = np.asarray(emb, dtype=np.float64)
+        if vecs.ndim != 2 or vecs.shape[0] < 2:
+            raise ValueError("ChildDetector.fit requires a non-empty 2D embedding matrix")
+        y = np.asarray(is_young, dtype=np.float64).reshape(-1)
+        ea_raw = np.asarray(est_age, dtype=np.float64).reshape(-1)
+        finite_mask = np.isfinite(ea_raw)
+        mu_a = float(np.mean(ea_raw[finite_mask])) if np.any(finite_mask) else 25.0
+        sd_a = max(float(np.std(ea_raw[finite_mask])), 1.0) if np.any(finite_mask) else 15.0
+        ea = np.where(finite_mask, ea_raw, mu_a)
+
+        X = np.column_stack([vecs, (ea - mu_a) / sd_a])
+        _, d = X.shape
+        n_pos = max(1.0, float(np.sum(y > 0.5)))
+        n_neg = max(1.0, float(np.sum(y < 0.5)))
+        sw = np.where(y > 0.5, 0.5 / n_pos, 0.5 / n_neg)
+        reg = max(float(l2_reg), 0.0)
+
+        def _obj(theta: np.ndarray) -> Tuple[float, np.ndarray]:
+            w, b = theta[:-1], theta[-1]
+            logits = X @ w + b
+            loss = float(np.sum(sw * (np.logaddexp(0.0, logits) - y * logits))) + 0.5 * reg * float(np.sum(w * w))
+            diff = sw * (expit(logits) - y)
+            return loss, np.concatenate([(X.T @ diff) + reg * w, [float(np.sum(diff))]])
+
+        x0 = np.zeros(d + 1, dtype=np.float64)
+        res = minimize(_obj, x0, jac=True, method="L-BFGS-B")
+        return cls(weights=res.x[:-1], bias=float(res.x[-1]), mu_a=mu_a, sd_a=sd_a)
+
+    def predict_prob(
+        self,
+        emb: np.ndarray,
+        est_age: Optional[Union[float, np.ndarray]] = None,
+    ) -> Union[float, np.ndarray]:
+        arr = np.asarray(emb, dtype=np.float64)
+        is_1d = arr.ndim == 1
+        mat = arr.reshape(1, -1) if is_1d else arr
+        if mat.shape[0] == 0:
+            return np.empty((0,), dtype=np.float64)
+        if mat.shape[1] != self.dim:
+            raise ValueError(f"ChildDetector expects embedding dim {self.dim}, got {mat.shape[1]}")
+
+        if est_age is None:
+            ea_norm = np.zeros(mat.shape[0], dtype=np.float64)
+        else:
+            ea_arr = np.asarray(est_age, dtype=np.float64).reshape(-1)
+            if ea_arr.size == 1 and mat.shape[0] > 1:
+                ea_arr = np.full(mat.shape[0], float(ea_arr[0]), dtype=np.float64)
+            elif ea_arr.shape[0] != mat.shape[0]:
+                raise ValueError(f"est_age length ({ea_arr.shape[0]}) != emb rows ({mat.shape[0]})")
+            ea_norm = np.where(np.isfinite(ea_arr), (ea_arr - self.mu_a) / self.sd_a, 0.0)
+
+        X = np.column_stack([mat, ea_norm])
+        probs = expit(X @ self.weights + self.bias).astype(np.float64)
+        return float(probs[0]) if is_1d else probs
+
+
+def pool_mean_lse(
+    c_llr: np.ndarray,
+    f_llr: np.ndarray,
+    f_pid_idx: np.ndarray,
+    n_persons: int,
+    beta: float = 1.0,
+    alpha: float = 0.30,
+) -> np.ndarray:
+    """
+    1/M-normalized Mean-LSE multi-photo pooling blending centroid LLR with length-normalized
+    log-sum-exp of photo LLRs: (1 - alpha) * c_llr + alpha * (logsumexp(beta*f) - log(M)) / beta.
+    """
+    c_arr = np.asarray(c_llr, dtype=np.float64).reshape(-1)
+    if n_persons <= 0:
+        return np.empty((0,), dtype=np.float64)
+    if float(alpha) <= 1e-9 or len(f_llr) == 0:
+        return c_arr.copy()
+
+    f_arr = np.asarray(f_llr, dtype=np.float64).reshape(-1)
+    pid_idx = np.asarray(f_pid_idx, dtype=np.int64).reshape(-1)
+    scaled = float(beta) * f_arr
+    max_sc = np.full(n_persons, -1e9, dtype=np.float64)
+    np.maximum.at(max_sc, pid_idx, scaled)
+    has_f = max_sc > -1e8
+    exp_shifted = np.exp(np.clip(scaled - max_sc[pid_idx], -80.0, 0.0))
+    sum_exp = np.zeros(n_persons, dtype=np.float64)
+    np.add.at(sum_exp, pid_idx, exp_shifted)
+    cnt_f = np.zeros(n_persons, dtype=np.float64)
+    np.add.at(cnt_f, pid_idx, 1.0)
+    lse = np.where(
+        cnt_f > 0.0,
+        (max_sc + np.log(np.maximum(sum_exp, 1e-300)) - np.log(np.maximum(cnt_f, 1.0))) / float(beta),
+        c_arr,
+    )
+    return np.where(has_f, (1.0 - float(alpha)) * c_arr + float(alpha) * lse, c_arr)
+
+
+class CrossAgeV3Stack:
+    """Container for Wave 2/3 Fast No-EMD dual-branch child-gated cross-age scoring stack."""
+
+    def __init__(
+        self,
+        tf_a: LeaceSubspaceTransform,
+        tf_b: LeaceSubspaceTransform,
+        asnorm_a: WeightedASNormScorer,
+        asnorm_b: WeightedASNormScorer,
+        bosaris: MultiBranchBosarisQMag,
+        child_detector: ChildDetector,
+        peri_proj_basis: Optional[np.ndarray],
+        peri_asnorm: WeightedASNormScorer,
+        s0_nonmate: float,
+        gap_gamma: float = 0.50,
+        w_peri: float = 0.10,
+        peri_top_k: int = 50,
+        lse_beta: float = 1.0,
+        lse_alpha: float = 0.30,
+        w_a: float = 0.55,
+        w_b: float = 0.45,
+    ):
+        self.tf_a = tf_a
+        self.tf_b = tf_b
+        self.asnorm_a = asnorm_a
+        self.asnorm_b = asnorm_b
+        self.bosaris = bosaris
+        self.child_detector = child_detector
+        self.dim_a = int(tf_a.dim)
+        self.dim_b = int(tf_b.dim)
+        self.total_dim = self.dim_a + self.dim_b
+        if asnorm_a.dim != self.dim_a or asnorm_b.dim != self.dim_b:
+            raise ValueError("AS-Norm branch dims must match LEACE transform dims")
+        if peri_asnorm.dim != self.total_dim or child_detector.dim != self.total_dim:
+            raise ValueError(f"Periocular/ChildDetector dims must match total_dim ({self.total_dim})")
+        if peri_proj_basis is not None and np.asarray(peri_proj_basis).size > 0:
+            pb = np.asarray(peri_proj_basis, dtype=np.float32)
+            if pb.ndim == 1:
+                pb = pb.reshape(1, -1)
+            if pb.ndim != 2 or pb.shape[1] != self.total_dim:
+                raise ValueError(f"peri_proj_basis shape {pb.shape} incompatible with {self.total_dim}")
+            self.peri_proj_basis = np.ascontiguousarray(_l2_normalize_rows(pb))
+        else:
+            self.peri_proj_basis = None
+        self.peri_asnorm = peri_asnorm
+        self.s0_nonmate = float(s0_nonmate)
+        self.gap_gamma = float(gap_gamma)
+        self.w_peri = float(w_peri)
+        self.peri_top_k = max(1, int(peri_top_k))
+        self.lse_beta = float(lse_beta)
+        self.lse_alpha = float(lse_alpha)
+        self.w_a = float(w_a)
+        self.w_b = float(w_b)
 
 
 # ---------------------------------------------------------------------------
@@ -1223,7 +1690,7 @@ def resolve_bundle_path(model_name: str, pretrained_dir: Optional[str] = None) -
 
 
 class CalibrationBundle:
-    """Serializes and loads all 4 calibration layers for one embedding engine."""
+    """Serializes and loads all calibration layers (v1/v2, plus optional v3 cross-age stack)."""
 
     def __init__(
         self,
@@ -1235,17 +1702,26 @@ class CalibrationBundle:
         cove: Optional[CoveCalibrator] = None,
         proj_basis: Optional[np.ndarray] = None,
         photo_hybrid_weight: float = 1.0,
-        schema_version: int = SCHEMA_VERSION,
+        schema_version: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        crossage_v3: Optional[CrossAgeV3Stack] = None,
     ):
         self.model_name = str(model_name)
         self.dim = int(dim)
-        self.schema_version = int(schema_version)
+        if schema_version is None:
+            self.schema_version = SCHEMA_VERSION_V3 if crossage_v3 is not None else SCHEMA_VERSION
+        else:
+            self.schema_version = int(schema_version)
         self.cohort_hash = asnorm.cohort_hash
         self.asnorm = asnorm
         self.qmf = qmf
         self.openset = openset
         self.cove = cove
+        self.crossage_v3 = crossage_v3
+        if crossage_v3 is not None and int(crossage_v3.total_dim) != self.dim:
+            raise ValueError(
+                f"CrossAgeV3Stack total_dim ({crossage_v3.total_dim}) != bundle dim ({self.dim})"
+            )
         if proj_basis is not None:
             pb = np.asarray(proj_basis, dtype=np.float32)
             if pb.ndim == 1:
@@ -1315,6 +1791,56 @@ class CalibrationBundle:
         if self.cove is not None:
             payload["cove_sorted_scores"] = self.cove.sorted_scores.astype(np.float32)
             payload["cove_n_identities"] = np.array([self.cove.n_identities], dtype=np.int64)
+        if self.crossage_v3 is not None:
+            v3 = self.crossage_v3
+            payload.update({
+                "v3_tf_a_M": v3.tf_a.M.astype(np.float32),
+                "v3_tf_a_bias": v3.tf_a.bias.astype(np.float32),
+                "v3_tf_b_M": v3.tf_b.M.astype(np.float32),
+                "v3_tf_b_bias": v3.tf_b.bias.astype(np.float32),
+                "v3_asnorm_a_cohort": v3.asnorm_a.cohort_vecs.astype(np.float32),
+                "v3_asnorm_a_params": np.array(
+                    [float(v3.asnorm_a.top_k), float(v3.asnorm_a.std_floor), float(v3.asnorm_a.alpha_e)],
+                    dtype=np.float64,
+                ),
+                "v3_asnorm_b_cohort": v3.asnorm_b.cohort_vecs.astype(np.float32),
+                "v3_asnorm_b_params": np.array(
+                    [float(v3.asnorm_b.top_k), float(v3.asnorm_b.std_floor), float(v3.asnorm_b.alpha_e)],
+                    dtype=np.float64,
+                ),
+                "v3_bosaris_weights": v3.bosaris.weights.astype(np.float64),
+                "v3_bosaris_bias": np.array([v3.bosaris.bias], dtype=np.float64),
+                "v3_bosaris_n_branches": np.array([v3.bosaris.n_branches], dtype=np.int64),
+                "v3_cdet_weights": v3.child_detector.weights.astype(np.float64),
+                "v3_cdet_params": np.array(
+                    [v3.child_detector.bias, v3.child_detector.mu_a, v3.child_detector.sd_a],
+                    dtype=np.float64,
+                ),
+                "v3_peri_asnorm_cohort": v3.peri_asnorm.cohort_vecs.astype(np.float32),
+                "v3_peri_asnorm_params": np.array(
+                    [float(v3.peri_asnorm.top_k), float(v3.peri_asnorm.std_floor), float(v3.peri_asnorm.alpha_e)],
+                    dtype=np.float64,
+                ),
+                "v3_scalars": np.array(
+                    [
+                        v3.s0_nonmate,
+                        v3.gap_gamma,
+                        v3.w_peri,
+                        float(v3.peri_top_k),
+                        v3.lse_beta,
+                        v3.lse_alpha,
+                        v3.w_a,
+                        v3.w_b,
+                    ],
+                    dtype=np.float64,
+                ),
+            })
+            if v3.tf_a.proj_basis is not None:
+                payload["v3_tf_a_proj_basis"] = v3.tf_a.proj_basis.astype(np.float32)
+            if v3.tf_b.proj_basis is not None:
+                payload["v3_tf_b_proj_basis"] = v3.tf_b.proj_basis.astype(np.float32)
+            if v3.peri_proj_basis is not None:
+                payload["v3_peri_proj_basis"] = v3.peri_proj_basis.astype(np.float32)
 
         np.savez_compressed(npz_path, **payload)
 
@@ -1345,6 +1871,28 @@ class CalibrationBundle:
             "cove_n_pairs": self.cove.n_pairs if self.cove else None,
             **self.metadata,
         }
+        if self.crossage_v3 is not None:
+            v3 = self.crossage_v3
+            meta_out["crossage_v3"] = {
+                "dim_a": v3.dim_a,
+                "dim_b": v3.dim_b,
+                "w_a": v3.w_a,
+                "w_b": v3.w_b,
+                "asnorm_a_cohort": v3.asnorm_a.m,
+                "asnorm_a_top_k": v3.asnorm_a.top_k,
+                "asnorm_a_std_floor": v3.asnorm_a.std_floor,
+                "asnorm_a_alpha_e": v3.asnorm_a.alpha_e,
+                "asnorm_b_cohort": v3.asnorm_b.m,
+                "asnorm_b_top_k": v3.asnorm_b.top_k,
+                "s0_nonmate": v3.s0_nonmate,
+                "gap_gamma": v3.gap_gamma,
+                "w_peri": v3.w_peri,
+                "peri_top_k": v3.peri_top_k,
+                "lse_beta": v3.lse_beta,
+                "lse_alpha": v3.lse_alpha,
+                "bosaris_weights": [float(x) for x in v3.bosaris.weights],
+                "bosaris_bias": v3.bosaris.bias,
+            }
         meta_path = self._meta_path(npz_path)
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(meta_out, f, indent=2)
@@ -1358,8 +1906,10 @@ class CalibrationBundle:
 
         with np.load(npz_path, allow_pickle=False) as d:
             schema = int(d["schema_version"][0])
-            if schema not in (1, 2):
-                raise ValueError(f"Unsupported calibration schema version {schema} (expected 1 or {SCHEMA_VERSION})")
+            if schema not in (1, 2, 3):
+                raise ValueError(
+                    f"Unsupported calibration schema version {schema} (expected 1, {SCHEMA_VERSION}, or {SCHEMA_VERSION_V3})"
+                )
 
             model_name = str(d["model_name"][0])
             dim = int(d["dim"][0])
@@ -1424,6 +1974,60 @@ class CalibrationBundle:
                     n_identities=int(d["cove_n_identities"][0]),
                 )
 
+            crossage_v3 = None
+            if "v3_tf_a_M" in d:
+                pa_proj = np.asarray(d["v3_tf_a_proj_basis"], dtype=np.float32) if "v3_tf_a_proj_basis" in d else None
+                pb_proj = np.asarray(d["v3_tf_b_proj_basis"], dtype=np.float32) if "v3_tf_b_proj_basis" in d else None
+                tf_a = LeaceSubspaceTransform(d["v3_tf_a_M"], d["v3_tf_a_bias"], proj_basis=pa_proj)
+                tf_b = LeaceSubspaceTransform(d["v3_tf_b_M"], d["v3_tf_b_bias"], proj_basis=pb_proj)
+
+                pa = d["v3_asnorm_a_params"]
+                pb = d["v3_asnorm_b_params"]
+                pp = d["v3_peri_asnorm_params"]
+                asnorm_a = WeightedASNormScorer(
+                    d["v3_asnorm_a_cohort"], top_k=int(round(float(pa[0]))), std_floor=float(pa[1]), alpha_e=float(pa[2])
+                )
+                asnorm_b = WeightedASNormScorer(
+                    d["v3_asnorm_b_cohort"], top_k=int(round(float(pb[0]))), std_floor=float(pb[1]), alpha_e=float(pb[2])
+                )
+                peri_asnorm = WeightedASNormScorer(
+                    d["v3_peri_asnorm_cohort"], top_k=int(round(float(pp[0]))), std_floor=float(pp[1]), alpha_e=float(pp[2])
+                )
+                bosaris = MultiBranchBosarisQMag(
+                    weights=d["v3_bosaris_weights"],
+                    bias=float(d["v3_bosaris_bias"][0]),
+                    n_branches=int(d["v3_bosaris_n_branches"][0]),
+                )
+                cd_p = d["v3_cdet_params"]
+                child_detector = ChildDetector(
+                    weights=d["v3_cdet_weights"],
+                    bias=float(cd_p[0]),
+                    mu_a=float(cd_p[1]),
+                    sd_a=float(cd_p[2]),
+                )
+                peri_proj_basis = (
+                    np.asarray(d["v3_peri_proj_basis"], dtype=np.float32) if "v3_peri_proj_basis" in d else None
+                )
+                sc = d["v3_scalars"]
+                crossage_v3 = CrossAgeV3Stack(
+                    tf_a=tf_a,
+                    tf_b=tf_b,
+                    asnorm_a=asnorm_a,
+                    asnorm_b=asnorm_b,
+                    bosaris=bosaris,
+                    child_detector=child_detector,
+                    peri_proj_basis=peri_proj_basis,
+                    peri_asnorm=peri_asnorm,
+                    s0_nonmate=float(sc[0]),
+                    gap_gamma=float(sc[1]),
+                    w_peri=float(sc[2]),
+                    peri_top_k=int(round(float(sc[3]))),
+                    lse_beta=float(sc[4]),
+                    lse_alpha=float(sc[5]),
+                    w_a=float(sc[6]) if len(sc) > 6 else 0.55,
+                    w_b=float(sc[7]) if len(sc) > 7 else 0.45,
+                )
+
         meta = {}
         meta_path = cls._meta_path(npz_path)
         if os.path.isfile(meta_path):
@@ -1444,4 +2048,5 @@ class CalibrationBundle:
             photo_hybrid_weight=photo_hybrid_weight,
             schema_version=schema,
             metadata=meta,
+            crossage_v3=crossage_v3,
         )

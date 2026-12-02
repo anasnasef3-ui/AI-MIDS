@@ -455,7 +455,9 @@ async def add_person_photo(
             photo_path=saved_path,
             age=age,
             model=engine.model_name,
-            quality=face_quality
+            quality=face_quality,
+            est_age=q["face"].get("est_age"),
+            peri_vec=q["face"].get("peri_vec"),
         )
     except ValueError as e:
         try:
@@ -524,6 +526,9 @@ async def search_persons(
                 min_sim,
                 engine.model_name,
                 q_probe,
+                None,
+                f.get("est_age"),
+                f.get("peri_vec"),
             )
         except ValueError as e:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))

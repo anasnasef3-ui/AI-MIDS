@@ -30,11 +30,17 @@ if ARC_DIR not in sys.path:
 
 from calibration import (
     SCHEMA_VERSION,
+    SCHEMA_VERSION_V3,
     CalibrationBundle,
+    ChildDetector,
     CoveCalibrator,
+    CrossAgeV3Stack,
     ExternalCohortASNorm,
+    LeaceSubspaceTransform,
+    MultiBranchBosarisQMag,
     OpenSetCalibrator,
     QMFCalibrator,
+    WeightedASNormScorer,
     compute_age_subspace_basis,
     compute_bg_zscore,
     compute_brier,
@@ -43,6 +49,7 @@ from calibration import (
     compute_proj_hash,
     fit_qmf,
     pav_cllr_min,
+    pool_mean_lse,
     resolve_bundle_path,
 )
 from face_engine_custom import compute_asnorm_scores
@@ -636,6 +643,140 @@ class TestCalibrationLayers(unittest.TestCase):
                 for a, b in zip(res_sw, res_fresh):
                     self.assertEqual(a["person_id"], b["person_id"])
                     self.assertAlmostEqual(a["calibrated_llr"], b["calibrated_llr"], places=4)
+            finally:
+                s_inc.db.close()
+                if s_fresh is not None:
+                    s_fresh.db.close()
+
+    def test_v3_crossage_stack_roundtrip_child_detector_and_store_parity(self):
+        rng = np.random.default_rng(404)
+        dim_a, dim_b = 512, 512
+        total_dim = dim_a + dim_b
+
+        # Build synthetic balanced young/adult cohort
+        idents = [f"coh_{i // 2}" for i in range(60)]
+        is_young = [i % 2 == 0 for i in range(60)]
+        vecs_a = _make_unit_vecs(rng, 60, dim_a)
+        vecs_b = _make_unit_vecs(rng, 60, dim_b)
+        vecs_ca = np.concatenate([np.sqrt(0.55) * vecs_a, np.sqrt(0.45) * vecs_b], axis=1)
+        vecs_peri = _make_unit_vecs(rng, 60, total_dim)
+        est_ages = np.where(np.array(is_young), 8.0, 36.0).astype(np.float32)
+
+        tf_a = LeaceSubspaceTransform.fit(vecs_a, is_young, idents, shrink=0.15, resid_svd_k=5)
+        tf_b = LeaceSubspaceTransform.fit(vecs_b, is_young, idents, shrink=0.15, resid_svd_k=5)
+        adm = ~np.array(is_young, dtype=bool)
+        asnorm_a = WeightedASNormScorer(tf_a.apply(vecs_a[adm]), top_k=20, std_floor=0.02, alpha_e=0.8)
+        asnorm_b = WeightedASNormScorer(tf_b.apply(vecs_b[adm]), top_k=20, std_floor=0.02, alpha_e=0.8)
+
+        y_fit = np.array([1] * 20 + [0] * 20, dtype=np.int32)
+        za = rng.normal(3.0, 1.0, 40) * np.where(y_fit == 1, 1.0, -0.5)
+        zb = rng.normal(2.5, 1.0, 40) * np.where(y_fit == 1, 1.0, -0.5)
+        ra = np.clip(0.3 * y_fit + rng.normal(0.0, 0.1, 40), -1.0, 1.0)
+        rb = np.clip(0.3 * y_fit + rng.normal(0.0, 0.1, 40), -1.0, 1.0)
+        q_fit = rng.uniform(0.6, 1.0, 40)
+        bos = MultiBranchBosarisQMag.fit([za, zb], [ra, rb], y_fit, q_fit)
+        cdet = ChildDetector.fit(vecs_ca, est_ages, is_young, l2_reg=0.05)
+
+        # Missing/NaN est_age marginalization in ChildDetector
+        p_none = cdet.predict_prob(vecs_ca[0], None)
+        p_nan = cdet.predict_prob(vecs_ca[0], np.nan)
+        self.assertAlmostEqual(p_none, p_nan, places=7)
+        p_arr = cdet.predict_prob(vecs_ca[:3], np.array([np.nan, 10.0, np.nan]))
+        self.assertAlmostEqual(float(p_arr[0]), p_none, places=7)
+
+        peri_basis = compute_age_subspace_basis(vecs_peri, idents, is_young, n_components=5)
+        peri_asnorm = WeightedASNormScorer(vecs_peri[adm], top_k=20, std_floor=0.02, alpha_e=0.8)
+        v3_stack = CrossAgeV3Stack(
+            tf_a=tf_a, tf_b=tf_b, asnorm_a=asnorm_a, asnorm_b=asnorm_b,
+            bosaris=bos, child_detector=cdet,
+            peri_proj_basis=peri_basis, peri_asnorm=peri_asnorm,
+            s0_nonmate=-1.0, gap_gamma=0.50, w_peri=0.10, peri_top_k=50,
+            lse_beta=1.0, lse_alpha=0.30,
+        )
+
+        # Verify pool_mean_lse 1/M invariance check on identical repeated faces
+        c_s = np.array([1.0, 0.5])
+        f_s = np.array([2.0, 2.0, 2.0, 0.2])
+        f_idx = np.array([0, 0, 0, 1], dtype=np.int64)
+        pooled = pool_mean_lse(c_s, f_s, f_idx, 2, beta=1.0, alpha=0.30)
+        self.assertAlmostEqual(float(pooled[0]), 0.7 * 1.0 + 0.3 * 2.0, places=6)
+
+        base_v2 = _make_synthetic_bundle(model_name="aimids_crossage", dim=total_dim, seed=405)
+        b_v3 = CalibrationBundle(
+            model_name="aimids_crossage",
+            dim=total_dim,
+            asnorm=base_v2.asnorm,
+            qmf=base_v2.qmf,
+            openset=base_v2.openset,
+            cove=base_v2.cove,
+            proj_basis=compute_age_subspace_basis(vecs_ca, idents, is_young, n_components=5),
+            photo_hybrid_weight=0.35,
+            schema_version=SCHEMA_VERSION_V3,
+            crossage_v3=v3_stack,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            npz_p = os.path.join(td, "calib_v3.npz")
+            b_v3.save(npz_p)
+            loaded = CalibrationBundle.load(npz_p)
+            self.assertEqual(loaded.schema_version, 3)
+            self.assertIsNotNone(loaded.crossage_v3)
+            np.testing.assert_allclose(loaded.crossage_v3.tf_a.M, tf_a.M, atol=1e-6)
+            np.testing.assert_allclose(loaded.crossage_v3.bosaris.weights, bos.weights, atol=1e-6)
+            np.testing.assert_allclose(loaded.crossage_v3.child_detector.weights, cdet.weights, atol=1e-6)
+
+            # FaceStore v3 incremental vs fresh parity + graceful fallback when est_age/peri_vec are None
+            db_p = os.path.join(td, "v3_store.db")
+            s_inc = FaceStore(db_p)
+            s_fresh = None
+            try:
+                s_inc.set_calibration_bundle("aimids_crossage", loaded)
+                pids = []
+                for i in range(5):
+                    pid = s_inc.add_person(f"V3_P_{i}")
+                    pids.append(pid)
+                    va = _make_unit_vecs(rng, 1, total_dim)[0]
+                    pa = _make_unit_vecs(rng, 1, total_dim)[0] if i != 2 else None
+                    ea = 7.0 if i % 2 == 0 else None
+                    s_inc.add_photo(
+                        pid, va, age=(6 if i % 2 == 0 else 30), model="aimids_crossage",
+                        quality=0.85, est_age=ea, peri_vec=pa,
+                    )
+                q = _make_unit_vecs(rng, 1, total_dim)[0]
+                res_no_aux = s_inc.search(q, k=5, model="aimids_crossage", probe_quality=0.9)
+                self.assertEqual(len(res_no_aux), 5)
+
+                s_inc.delete_person(pids[1])
+                pid_new = s_inc.add_person("V3_New")
+                q_peri = _make_unit_vecs(rng, 1, total_dim)[0]
+                s_inc.add_photo(
+                    pid_new, q, age=5, model="aimids_crossage", quality=0.9,
+                    est_age=6.0, peri_vec=q_peri,
+                )
+                res_inc = s_inc.search(
+                    q, k=5, model="aimids_crossage", probe_quality=0.9,
+                    probe_est_age=35.0, probe_peri_vec=q_peri,
+                )
+                self.assertEqual(res_inc[0]["person_id"], pid_new)
+
+                s_fresh = FaceStore(db_p)
+                s_fresh.set_calibration_bundle("aimids_crossage", loaded)
+                res_fresh = s_fresh.search(
+                    q, k=5, model="aimids_crossage", probe_quality=0.9,
+                    probe_est_age=35.0, probe_peri_vec=q_peri,
+                )
+                self.assertEqual(len(res_inc), len(res_fresh))
+                for r_a, r_b in zip(res_inc, res_fresh):
+                    self.assertEqual(r_a["person_id"], r_b["person_id"])
+                    self.assertAlmostEqual(r_a["calibrated_llr"], r_b["calibrated_llr"], places=4)
+
+                # Sparse half-zero 1024-d unit vector compatibility
+                e_sparse = np.zeros(total_dim, dtype=np.float32)
+                e_sparse[3] = 1.0
+                pid_sp = s_inc.add_person("V3_Sparse")
+                s_inc.add_photo(pid_sp, e_sparse, model="aimids_crossage", quality=0.9)
+                res_sp = s_inc.search(e_sparse, k=5, model="aimids_crossage", probe_quality=0.9)
+                self.assertEqual(res_sp[0]["person_id"], pid_sp)
             finally:
                 s_inc.db.close()
                 if s_fresh is not None:
