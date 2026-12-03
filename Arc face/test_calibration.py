@@ -782,6 +782,93 @@ class TestCalibrationLayers(unittest.TestCase):
                 if s_fresh is not None:
                     s_fresh.db.close()
 
+    def test_v3_compute_px_child_leak_legacy_compat_and_25k_openset(self):
+        rng = np.random.default_rng(808)
+        bundle = CalibrationBundle.load(resolve_bundle_path("aimids_crossage")) if os.path.isfile(
+            resolve_bundle_path("aimids_crossage")
+        ) else None
+
+        # Synthetic 25K OpenSetCalibrator monotonicity & roundtrip
+        base = rng.normal(-2.5, 1.1, 1200).astype(np.float32)
+        n_grid_25k = [1, 50, 300, 1000, 2814, 5000, 10000, 25000]
+        # Simulate monotonic increasing extreme distributions up to N=25,000
+        max_rows = [
+            (rng.normal(0.4 * np.log1p(n), 0.7, 350) + np.max(base) * 0.25).astype(np.float32)
+            for n in n_grid_25k
+        ]
+        os25 = OpenSetCalibrator.fit(n_grid_25k, max_rows, base, tail_quantile=0.95)
+        self.assertEqual(int(os25.n_grid[-1]), 25000)
+        ts_1k, tp_1k = os25.tier_thresholds(1000)
+        ts_25k, tp_25k = os25.tier_thresholds(25000)
+        self.assertGreaterEqual(ts_25k, ts_1k)
+        self.assertGreaterEqual(tp_25k, tp_1k)
+        self.assertGreaterEqual(os25.p_nonmate(ts_25k, 25000), os25.p_nonmate(ts_25k, 1000))
+
+        # Synthetic v3 stack for compute_px & legacy 8-scalar backward compatibility
+        dim_a, dim_b = 512, 512
+        total_dim = dim_a + dim_b
+        idents = [f"c_{i // 2}" for i in range(40)]
+        is_young = [i % 2 == 0 for i in range(40)]
+        va = _make_unit_vecs(rng, 40, dim_a)
+        vb = _make_unit_vecs(rng, 40, dim_b)
+        vca = np.concatenate([np.sqrt(0.55) * va, np.sqrt(0.45) * vb], axis=1)
+        vp = _make_unit_vecs(rng, 40, total_dim)
+        ea = np.where(np.array(is_young), 7.0, 35.0).astype(np.float32)
+
+        tf_a = LeaceSubspaceTransform.fit(va, is_young, idents, shrink=0.15, resid_svd_k=3)
+        tf_b = LeaceSubspaceTransform.fit(vb, is_young, idents, shrink=0.15, resid_svd_k=3)
+        adm = ~np.array(is_young, dtype=bool)
+        asnorm_a = WeightedASNormScorer(tf_a.apply(va[adm]), top_k=10, std_floor=0.02, alpha_e=0.8)
+        asnorm_b = WeightedASNormScorer(tf_b.apply(vb[adm]), top_k=10, std_floor=0.02, alpha_e=0.8)
+        y_fit = np.array([1] * 15 + [0] * 15, dtype=np.int32)
+        bos = MultiBranchBosarisQMag.fit(
+            [rng.normal(2.0 * y_fit - 0.5, 1.0), rng.normal(2.0 * y_fit - 0.5, 1.0)],
+            [np.clip(0.3 * y_fit, -1, 1), np.clip(0.3 * y_fit, -1, 1)],
+            y_fit, np.ones(30),
+        )
+        cdet = ChildDetector.fit(vca, ea, is_young, l2_reg=0.002)
+        v3_gated = CrossAgeV3Stack(
+            tf_a=tf_a, tf_b=tf_b, asnorm_a=asnorm_a, asnorm_b=asnorm_b,
+            bosaris=bos, child_detector=cdet,
+            peri_proj_basis=compute_age_subspace_basis(vp, idents, is_young, n_components=3),
+            peri_asnorm=WeightedASNormScorer(vp[adm], top_k=10, std_floor=0.02, alpha_e=0.8),
+            s0_nonmate=-1.0, gap_gamma=0.5, w_peri=0.1, peri_top_k=50,
+            probe_adult_tau=0.65, probe_adult_power=1.5,
+        )
+        # Child probe (p_cq >= 0.65) hitting child gallery -> zero routing leak!
+        self.assertAlmostEqual(float(v3_gated.compute_px(0.65, 1.0)), 0.0, places=7)
+        self.assertAlmostEqual(float(v3_gated.compute_px(0.85, 1.0)), 0.0, places=7)
+        # Adult probe (p_cq = 0.10) hitting child gallery stays strong, hitting adult gallery is 0.0
+        px_ad = v3_gated.compute_px(np.array([0.10, 0.10]), np.array([1.0, 0.0]))
+        self.assertGreater(float(px_ad[0]), 0.70)
+        self.assertAlmostEqual(float(px_ad[1]), 0.0, places=7)
+
+        base_v2 = _make_synthetic_bundle(model_name="aimids_crossage", dim=total_dim, seed=809)
+        b_v3 = CalibrationBundle(
+            model_name="aimids_crossage", dim=total_dim,
+            asnorm=base_v2.asnorm, qmf=base_v2.qmf, openset=os25, cove=base_v2.cove,
+            proj_basis=compute_age_subspace_basis(vca, idents, is_young, n_components=3),
+            photo_hybrid_weight=0.35, schema_version=SCHEMA_VERSION_V3, crossage_v3=v3_gated,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p_new = os.path.join(td, "v3_new.npz")
+            b_v3.save(p_new)
+            loaded_new = CalibrationBundle.load(p_new)
+            self.assertAlmostEqual(loaded_new.crossage_v3.probe_adult_tau, 0.65, places=6)
+            self.assertAlmostEqual(loaded_new.crossage_v3.probe_adult_power, 1.5, places=6)
+            self.assertEqual(int(loaded_new.openset.n_grid[-1]), 25000)
+
+            # Truncate v3_scalars to legacy 8 entries -> defaults to (1.0, 1.0)
+            with np.load(p_new, allow_pickle=False) as d:
+                legacy_payload = {k: d[k] for k in d.files}
+            legacy_payload["v3_scalars"] = legacy_payload["v3_scalars"][:8]
+            p_leg = os.path.join(td, "v3_legacy.npz")
+            np.savez_compressed(p_leg, **legacy_payload)
+            loaded_leg = CalibrationBundle.load(p_leg)
+            self.assertAlmostEqual(loaded_leg.crossage_v3.probe_adult_tau, 1.0, places=6)
+            self.assertAlmostEqual(loaded_leg.crossage_v3.probe_adult_power, 1.0, places=6)
+        _ = bundle
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

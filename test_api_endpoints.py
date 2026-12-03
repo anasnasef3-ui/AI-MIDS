@@ -239,6 +239,11 @@ def run_tests():
           and "framing-oval-max" not in r_demo.text
           and "autoCaptureToggle" in r_demo.text
           and "/api/persons" in r_demo.text)
+    check("GET /demo includes Top 50 option and investigative search filters",
+          '<option value="50">Top 50</option>' in r_demo.text
+          and 'id="searchGender"' in r_demo.text
+          and 'id="searchMinAge"' in r_demo.text
+          and 'id="searchMaxAge"' in r_demo.text)
     r_trav = requests.get(f"{BASE_URL}/api/demo/probes/..%2F..%2Fapi.py")
     check("Demo probe route blocks path traversal",
           r_trav.status_code in (400, 404),
@@ -304,6 +309,96 @@ def run_tests():
     with open(now_photo_path, "rb") as f:
         r_k51 = requests.post(f"{BASE_URL}/api/search", files={"file": ("now.png", f, "image/png")}, data={"k": 51})
         check("k=51 rejected with 400", r_k51.status_code == 400)
+    with open(now_photo_path, "rb") as f:
+        r_k50 = requests.post(f"{BASE_URL}/api/search", files={"file": ("now.png", f, "image/png")}, data={"k": 50})
+        k50_matches = r_k50.json()["results"][0].get("matches", []) if r_k50.status_code == 200 and r_k50.json().get("results") else []
+        check("k=50 accepted with 200", r_k50.status_code == 200 and len(k50_matches) >= 1 and len(k50_matches) <= 50,
+              f"(status={r_k50.status_code}, matches={len(k50_matches)})")
+
+    # Validate gender/min_age/max_age bounds and filtering
+    with open(now_photo_path, "rb") as f:
+        r_bad_gender = requests.post(
+            f"{BASE_URL}/api/search",
+            files={"file": ("now.png", f, "image/png")},
+            data={"k": 10, "gender": "unknown_xyz"},
+        )
+        check("Invalid gender rejected with 400", r_bad_gender.status_code == 400, f"(got {r_bad_gender.status_code})")
+    with open(now_photo_path, "rb") as f:
+        r_bad_age_range = requests.post(
+            f"{BASE_URL}/api/search",
+            files={"file": ("now.png", f, "image/png")},
+            data={"k": 10, "min_age": 30, "max_age": 20},
+        )
+        check("min_age > max_age rejected with 400", r_bad_age_range.status_code == 400, f"(got {r_bad_age_range.status_code})")
+    with open(now_photo_path, "rb") as f:
+        r_bad_min_age = requests.post(
+            f"{BASE_URL}/api/search",
+            files={"file": ("now.png", f, "image/png")},
+            data={"k": 10, "min_age": -1},
+        )
+        check("min_age < 0 rejected with 400", r_bad_min_age.status_code == 400, f"(got {r_bad_min_age.status_code})")
+    with open(now_photo_path, "rb") as f:
+        r_bad_max_age = requests.post(
+            f"{BASE_URL}/api/search",
+            files={"file": ("now.png", f, "image/png")},
+            data={"k": 10, "max_age": 121},
+        )
+        check("max_age > 120 rejected with 400", r_bad_max_age.status_code == 400, f"(got {r_bad_max_age.status_code})")
+
+    # Valid age filtering: Anas registered at age 5/6, Hoz has no explicit age (est_age ~73)
+    with open(now_photo_path, "rb") as f:
+        r_age_child = requests.post(
+            f"{BASE_URL}/api/search",
+            files={"file": ("now.png", f, "image/png")},
+            data={"k": 10, "min_age": 1, "max_age": 15},
+        )
+        age_child_pids = [m["person_id"] for m in (r_age_child.json()["results"][0].get("matches", []) if r_age_child.status_code == 200 and r_age_child.json().get("results") else [])]
+        check("min_age/max_age filter keeps matching age range and excludes out-of-range",
+              r_age_child.status_code == 200 and test_pid in age_child_pids and hoz_pid not in age_child_pids,
+              f"(pids={age_child_pids})")
+    with open(now_photo_path, "rb") as f:
+        r_age_senior = requests.post(
+            f"{BASE_URL}/api/search",
+            files={"file": ("now.png", f, "image/png")},
+            data={"k": 10, "min_age": 60, "max_age": 90},
+        )
+        age_senior_pids = [m["person_id"] for m in (r_age_senior.json()["results"][0].get("matches", []) if r_age_senior.status_code == 200 and r_age_senior.json().get("results") else [])]
+        check("min_age/max_age filter excludes younger known-age person",
+              r_age_senior.status_code == 200 and test_pid not in age_senior_pids,
+              f"(pids={age_senior_pids})")
+
+    # Valid gender filtering (add a temporary adult male person with est_gender >= 0.5)
+    r_male_p = requests.post(f"{BASE_URL}/api/persons", data={"name": "Adult Male Filter Test", "notes": "Gender filter"})
+    male_pid = r_male_p.json().get("person_id")
+    try:
+        with open(now_photo_path, "rb") as f:
+            requests.post(
+                f"{BASE_URL}/api/persons/{male_pid}/photos",
+                files={"file": ("now.png", f, "image/png")},
+                data={"age": 28},
+            )
+        with open(now_photo_path, "rb") as f:
+            r_g_male = requests.post(
+                f"{BASE_URL}/api/search",
+                files={"file": ("now.png", f, "image/png")},
+                data={"k": 10, "gender": "male"},
+            )
+            g_male_pids = [m["person_id"] for m in (r_g_male.json()["results"][0].get("matches", []) if r_g_male.status_code == 200 and r_g_male.json().get("results") else [])]
+        with open(now_photo_path, "rb") as f:
+            r_g_female = requests.post(
+                f"{BASE_URL}/api/search",
+                files={"file": ("now.png", f, "image/png")},
+                data={"k": 10, "gender": "female"},
+            )
+            g_female_pids = [m["person_id"] for m in (r_g_female.json()["results"][0].get("matches", []) if r_g_female.status_code == 200 and r_g_female.json().get("results") else [])]
+        check("gender='male' and gender='female' filters partition male vs female est_gender",
+              r_g_male.status_code == 200 and r_g_female.status_code == 200
+              and male_pid in g_male_pids and male_pid not in g_female_pids
+              and hoz_pid in g_female_pids and hoz_pid not in g_male_pids,
+              f"(male_pids={g_male_pids}, female_pids={g_female_pids})")
+    finally:
+        if male_pid:
+            requests.delete(f"{BASE_URL}/api/persons/{male_pid}")
 
     with open(now_photo_path, "rb") as f:
         r = requests.post(

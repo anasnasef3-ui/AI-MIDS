@@ -15,6 +15,7 @@ Also provides pure-NumPy Adaptive Score Normalization (AS-Norm) helpers for
 cohort-normalized evaluation and FaceStore similarity calibration.
 """
 import os
+from typing import Optional
 import cv2
 import numpy as np
 from insightface.utils import face_align
@@ -164,10 +165,10 @@ class FaceEngineCrossAge:
         emb2 = self.adaface._embed_chip(aimg_flip)
         return self._l2_normalize(emb1 + emb2)
 
-    def _estimate_age(self, img_for_crop, f):
-        """Estimates apparent age in [0, 100] via InsightFace genderage.onnx, or None if unavailable."""
+    def _estimate_gender_age(self, img_for_crop, f) -> tuple[Optional[float], Optional[float]]:
+        """Estimates (male_prob in [0, 1], apparent_age in [0, 100]) via a single genderage.onnx pass."""
         if self._genderage_sess is None:
-            return None
+            return (None, None)
         try:
             bbox = f.bbox
             w = float(bbox[2] - bbox[0])
@@ -182,11 +183,20 @@ class FaceEngineCrossAge:
                 {self._genderage_input_name: blob},
             )[0]
             pred = np.asarray(out, dtype=np.float32).reshape(-1)
-            if pred.size < 3 or not np.isfinite(pred[2]):
-                return None
-            return float(np.clip(pred[2] * 100.0, 0.0, 100.0))
+            est_gender: Optional[float] = None
+            if pred.size >= 2 and np.all(np.isfinite(pred[:2])):
+                # InsightFace genderage.onnx: pred[0] = Female logit, pred[1] = Male logit.
+                est_gender = float(1.0 / (1.0 + np.exp(-np.clip(float(pred[1] - pred[0]), -40.0, 40.0))))
+            est_age: Optional[float] = None
+            if pred.size >= 3 and np.isfinite(pred[2]):
+                est_age = float(np.clip(pred[2] * 100.0, 0.0, 100.0))
+            return (est_gender, est_age)
         except Exception:
-            return None
+            return (None, None)
+
+    def _estimate_age(self, img_for_crop, f):
+        """Estimates apparent age in [0, 100] via InsightFace genderage.onnx, or None if unavailable."""
+        return self._estimate_gender_age(img_for_crop, f)[1]
 
     def _embed_periocular(self, aimg):
         """Computes 1024-d upper-face/periocular vector from aligned chip masked below row 72."""
@@ -220,7 +230,7 @@ class FaceEngineCrossAge:
         bbox = [float(v) - pad for v in f.bbox]
         kps = (np.asarray(f.kps, dtype=np.float32) - pad).tolist()
         quality = compute_face_quality(aimg, kps, bbox)
-        est_age = self._estimate_age(img_for_crop, f)
+        est_gender, est_age = self._estimate_gender_age(img_for_crop, f)
         peri_vec = self._embed_periocular(aimg)
 
         return {
@@ -230,6 +240,7 @@ class FaceEngineCrossAge:
             "det_score": float(f.det_score),
             "quality": quality,
             "dim": self.embedding_dim,
+            "est_gender": est_gender,
             "est_age": est_age,
             "peri_vec": peri_vec,
         }

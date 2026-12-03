@@ -34,11 +34,17 @@ from strict_eval import (
     build_pairwise_comparisons,
     cluster_bootstrap_ci,
     ensure_strict_embeddings,
+    evaluate_fgnet_loo,
     evaluate_retrieval_scope,
     evaluate_verification_pairs,
+    get_agedb_official_cache_path,
+    get_cache_path,
     load_agedb30_official,
     load_cacd_finetune_identities,
+    load_ecaf_verification_pairs,
+    load_fgnet_loo,
     mcnemar_exact,
+    resolve_strict_cache_tag,
     should_skip_caf,
     validate_headline_scope_size,
     verify_cache_integrity,
@@ -659,6 +665,327 @@ class TestStrictEval(unittest.TestCase):
             with mock.patch.object(strict_eval, "load_agedb30_official", side_effect=GuardError("test guard")):
                 rc = strict_eval.main(["--engines", "antelopev2", "--suites", "agedb30_official", "--out", td])
                 self.assertEqual(rc, 2)
+
+    def test_12_paper_protocols_cli_and_cache_isolation(self):
+        parser = build_arg_parser()
+        args_default = parser.parse_args([])
+        self.assertFalse(args_default.include_paper_protocols)
+        args_paper = parser.parse_args(["--include-paper-protocols"])
+        self.assertTrue(args_paper.include_paper_protocols)
+
+        # Model tag isolates cache paths from legacy pre-child_ft filenames
+        legacy_p = get_cache_path(ARC_DIR, "fgnet", "aimids_crossage", True)
+        child_p = get_cache_path(
+            ARC_DIR, "fgnet", "aimids_crossage", True, model_tag="aimids_adaface_ir101_child_ft_abcd1234"
+        )
+        self.assertNotEqual(legacy_p, child_p)
+        self.assertTrue(os.path.basename(legacy_p) == "bench_cache_fgnet_aimids_crossage_tta.npz")
+        self.assertIn("aimids_adaface_ir101_child_ft_abcd1234", os.path.basename(child_p))
+
+        agedb_leg = get_agedb_official_cache_path(ARC_DIR, "aimids_crossage", True)
+        agedb_chi = get_agedb_official_cache_path(
+            ARC_DIR, "aimids_crossage", True, model_tag="aimids_adaface_ir101_child_ft_abcd1234"
+        )
+        self.assertNotEqual(agedb_leg, agedb_chi)
+
+        # Antelopev2 never gets a child_ft tag; AIMIDS_ONNX_PATH triggers hash-tagged isolation
+        self.assertEqual(resolve_strict_cache_tag("antelopev2"), (None, None))
+        with tempfile.TemporaryDirectory() as td:
+            child_onnx = os.path.join(td, "aimids_adaface_ir101_child_ft.onnx")
+            legacy_onnx = os.path.join(td, "aimids_adaface_ir101_ft.onnx")
+            with open(child_onnx, "wb") as f:
+                f.write(b"synthetic_child_ft_weights")
+            with open(legacy_onnx, "wb") as f:
+                f.write(b"synthetic_legacy_weights")
+
+            with mock.patch.dict(os.environ, {"AIMIDS_ONNX_PATH": child_onnx}):
+                eff, tag = resolve_strict_cache_tag("aimids_crossage")
+                self.assertEqual(eff, os.path.abspath(child_onnx))
+                self.assertIsNotNone(tag)
+                self.assertTrue(tag.startswith("aimids_adaface_ir101_child_ft_"))
+
+            with mock.patch.dict(os.environ, {"AIMIDS_ONNX_PATH": legacy_onnx}):
+                eff_l, tag_l = resolve_strict_cache_tag("aimids_crossage")
+                self.assertEqual(eff_l, os.path.abspath(legacy_onnx))
+                self.assertIsNone(tag_l)
+
+    def test_13_fgnet_loo_loader_and_evaluator(self):
+        with tempfile.TemporaryDirectory() as td:
+            n_subj = 12
+            imgs_per_subj = 4
+            dim = 64
+            rng = np.random.default_rng(303)
+            cache = {}
+
+            for s in range(n_subj):
+                base = np.zeros(dim, dtype=np.float32)
+                base[s] = 1.0
+                for k in range(imgs_per_subj):
+                    age = 5 + k * 8
+                    fp = os.path.join(td, f"{s + 1:03d}A{age:02d}.JPG")
+                    _write_dummy_jpg(fp, s * 10 + k + 1)
+                    ortho = _unit_vec(rng.normal(size=dim))
+                    ortho = _unit_vec(ortho - float(np.dot(ortho, base)) * base)
+                    # cos with same-subject mates ~ 0.85 (< 0.97 near-dup)
+                    cache[fp] = _unit_vec(0.92 * base + 0.39 * ortho)
+
+            # Decoy sibling folder inside td must be ignored by non-recursive scan
+            decoy_dir = os.path.join(td, "images_aligned")
+            _write_dummy_jpg(os.path.join(decoy_dir, "001A99.JPG"), 99)
+
+            with self.assertRaises(GuardError):
+                load_fgnet_loo(root=td, expected_ids=82, expected_images=1002)
+
+            items, meta = load_fgnet_loo(root=td, expected_ids=n_subj, expected_images=n_subj * imgs_per_subj)
+            self.assertEqual(meta["n_subjects"], n_subj)
+            self.assertEqual(meta["n_images"], n_subj * imgs_per_subj)
+
+            loo_res, probe_map = evaluate_fgnet_loo(items, cache, bootstrap_n=100, seed=0)
+            clean = loo_res["modes"]["raw"]["clean"]
+            wnd = loo_res["modes"]["raw"]["with_near_duplicates"]
+            self.assertEqual(clean["probes"], 48)
+            self.assertEqual(clean["rank1"], 100.0)
+            self.assertEqual(clean["top10"], 100.0)
+            self.assertEqual(wnd["top10_image"], 100.0)
+            self.assertEqual(clean["n_near_dup_excluded"], 0)
+            self.assertEqual(len(probe_map["raw"]), 48)
+
+            # Failed probe detection stays in denominator as a miss (47/48)
+            cache_fail = dict(cache)
+            cache_fail[items[0]["path"]] = None
+            loo_fail, _ = evaluate_fgnet_loo(items, cache_fail, bootstrap_n=50, seed=0)
+            self.assertEqual(loo_fail["modes"]["raw"]["clean"]["n_failed_probe_detect"], 1)
+            self.assertAlmostEqual(loo_fail["modes"]["raw"]["clean"]["rank1"], (47.0 / 48.0) * 100.0, places=5)
+
+            # Near-duplicate mate (cos >= 0.995) triggers clean exclusion while keeping all 48 in with_near_duplicates
+            cache_nd = dict(cache)
+            v0 = cache[items[0]["path"]]
+            ortho_nd = _unit_vec(rng.normal(size=dim))
+            ortho_nd = _unit_vec(ortho_nd - float(np.dot(ortho_nd, v0)) * v0)
+            cache_nd[items[1]["path"]] = _unit_vec(0.997 * v0 + np.sqrt(1.0 - 0.997 ** 2) * ortho_nd)
+            loo_nd, _ = evaluate_fgnet_loo(items, cache_nd, bootstrap_n=50, seed=0)
+            self.assertEqual(loo_nd["n_near_dup_excluded"], 2)
+            self.assertEqual(loo_nd["modes"]["raw"]["clean"]["probes"], 46)
+            self.assertEqual(loo_nd["modes"]["raw"]["with_near_duplicates"]["probes"], 48)
+
+            # Random embeddings collapse near chance (1/12 ~ 8.3%)
+            rand_cache = {it["path"]: _unit_vec(rng.normal(size=dim)) for it in items}
+            loo_rand, _ = evaluate_fgnet_loo(items, rand_cache, bootstrap_n=50, seed=0)
+            self.assertLess(loo_rand["modes"]["raw"]["with_near_duplicates"]["rank1"], 30.0)
+
+    def test_14_ecaf_verification_loader_and_evaluator(self):
+        with tempfile.TemporaryDirectory() as td:
+            img_dir = os.path.join(td, "img_ffhq")
+            pairs_dir = os.path.join(td, "image_pairs")
+            os.makedirs(img_dir, exist_ok=True)
+            os.makedirs(pairs_dir, exist_ok=True)
+
+            rng = np.random.default_rng(404)
+            dim = 64
+            cache = {}
+
+            def _build_pairs_file(fname: str, n_per_fold_per_cls: int):
+                fpath = os.path.join(pairs_dir, fname)
+                lines = []
+                img_idx = 0
+                for fold in range(10):
+                    for i in range(n_per_fold_per_cls):
+                        base = _unit_vec(rng.normal(size=dim))
+                        noise = _unit_vec(rng.normal(size=dim))
+                        partner = _unit_vec(0.93 * base + 0.36 * noise)
+                        n1 = f"PersonA_{fold}_{i}_child_000.png"
+                        n2 = f"PersonA_{fold}_{i}_adult_000.png"
+                        p1 = os.path.join(img_dir, n1)
+                        p2 = os.path.join(img_dir, n2)
+                        _write_dummy_jpg(p1, img_idx + 1)
+                        _write_dummy_jpg(p2, img_idx + 2)
+                        img_idx += 2
+                        cache[p1] = base
+                        cache[p2] = partner
+                        lines.append(f"{n1},{n2},1\n")
+                    for i in range(n_per_fold_per_cls):
+                        va = _unit_vec(rng.normal(size=dim))
+                        vb = _unit_vec(rng.normal(size=dim))
+                        vb = _unit_vec(vb - float(np.dot(va, vb)) * va)
+                        n1 = f"PersonB_{fold}_{i}_child_000.png"
+                        n2 = f"PersonC_{fold}_{i}_adult_000.png"
+                        p1 = os.path.join(img_dir, n1)
+                        p2 = os.path.join(img_dir, n2)
+                        _write_dummy_jpg(p1, img_idx + 1)
+                        _write_dummy_jpg(p2, img_idx + 2)
+                        img_idx += 2
+                        cache[p1] = va
+                        cache[p2] = vb
+                        lines.append(f"{n1},{n2},0\n")
+                with open(fpath, "w", encoding="utf-8") as fh:
+                    fh.writelines(lines)
+                return fpath
+
+            a2c_path = _build_pairs_file("adult2child.txt", 3)  # 60 pairs
+            c2c_path = _build_pairs_file("child2child.txt", 2)  # 40 pairs
+
+            a2c_pairs, a2c_meta = load_ecaf_verification_pairs(
+                a2c_path, img_dir=img_dir, protocol_name="ecaf_adult2child",
+                expected_total=60, expected_per_fold=6, cohort_ids=set(),
+            )
+            c2c_pairs, _ = load_ecaf_verification_pairs(
+                c2c_path, img_dir=img_dir, protocol_name="ecaf_child2child",
+                expected_total=40, expected_per_fold=4, cohort_ids=set(),
+            )
+            self.assertEqual(len(a2c_pairs), 60)
+            self.assertEqual(len(c2c_pairs), 40)
+            self.assertEqual(a2c_meta["cohort_overlap_count"], 0)
+
+            res_a2c, oof_a2c = evaluate_verification_pairs(a2c_pairs, cache)
+            res_c2c, oof_c2c = evaluate_verification_pairs(c2c_pairs, cache)
+            self.assertEqual(res_a2c["mean_acc"], 100.0)
+            self.assertEqual(res_c2c["mean_acc"], 100.0)
+
+            # Shuffled labels collapse near 50%
+            shuf_lbls = [p[2] for p in a2c_pairs]
+            rng.shuffle(shuf_lbls)
+            shuf_pairs = [(a, b, int(l), f) for (a, b, _, f), l in zip(a2c_pairs, shuf_lbls)]
+            res_shuf, oof_shuf = evaluate_verification_pairs(shuf_pairs, cache)
+            self.assertLess(res_shuf["mean_acc"], 75.0)
+
+            # Pairwise comparisons include ecaf_adult2child & ecaf_child2child
+            cmp_res = build_pairwise_comparisons(
+                ["eng_a", "eng_b"],
+                {
+                    "eng_a": {"verification_oof": {"ecaf_adult2child": oof_a2c, "ecaf_child2child": oof_c2c}, "retrieval_probes": {}},
+                    "eng_b": {"verification_oof": {"ecaf_adult2child": oof_shuf, "ecaf_child2child": oof_c2c}, "retrieval_probes": {}},
+                },
+            )
+            self.assertIn("ecaf_adult2child", cmp_res["eng_a_vs_eng_b"]["verification"])
+            self.assertIn("ecaf_child2child", cmp_res["eng_a_vs_eng_b"]["verification"])
+            self.assertTrue(cmp_res["eng_a_vs_eng_b"]["verification"]["ecaf_adult2child"]["significant_p05"])
+
+            # Guard failures: imbalanced fold, missing file, bad label
+            bad_imb = os.path.join(pairs_dir, "bad_imb.txt")
+            with open(a2c_path, "r", encoding="utf-8") as src:
+                bad_lines = src.readlines()
+            bad_lines[0] = bad_lines[0].replace(",1", ",0")
+            with open(bad_imb, "w", encoding="utf-8") as dst:
+                dst.writelines(bad_lines)
+            with self.assertRaises(GuardError):
+                load_ecaf_verification_pairs(bad_imb, img_dir=img_dir, expected_total=60, expected_per_fold=6, cohort_ids=set())
+
+            bad_miss = os.path.join(pairs_dir, "bad_miss.txt")
+            with open(bad_miss, "w", encoding="utf-8") as dst:
+                dst.writelines([bad_lines[1].replace("PersonA", "MissingPerson")] + bad_lines[1:])
+            with self.assertRaises(GuardError):
+                load_ecaf_verification_pairs(bad_miss, img_dir=img_dir, expected_total=60, expected_per_fold=6, cohort_ids=set())
+
+    def test_15_v3_sidecar_and_main_include_paper_protocols(self):
+        with tempfile.TemporaryDirectory() as td:
+            rng = np.random.default_rng(707)
+            p1 = os.path.join(td, "p1.jpg")
+            p2 = os.path.join(td, "p2.jpg")
+            _write_dummy_jpg(p1, 11)
+            _write_dummy_jpg(p2, 22)
+            by_bytes = {}
+            for idx, p in enumerate((p1, p2)):
+                img = cv2.imdecode(np.fromfile(p, dtype=np.uint8), cv2.IMREAD_COLOR)
+                by_bytes[img.tobytes()] = (
+                    _unit_vec(rng.normal(size=64)),
+                    float(7.5 + idx * 20.0),
+                    _unit_vec(rng.normal(size=64)),
+                )
+
+            class _V3FakeEngine:
+                use_gpu = False
+
+                def embed(self, img_bgr):
+                    emb, ea, pv = by_bytes[img_bgr.tobytes()]
+                    return {"embedding": emb.copy(), "det_score": 0.99, "est_age": ea, "peri_vec": pv.copy()}
+
+            cache_path = os.path.join(td, "v3_test_cache.npz")
+            v3_meta_1 = {}
+            ensure_strict_embeddings([p1, p2], cache_path, lambda: _V3FakeEngine(), v3_meta_out=v3_meta_1)
+            self.assertAlmostEqual(v3_meta_1["est_ages"][p1], 7.5, places=4)
+            self.assertEqual(v3_meta_1["peri_vecs"][p1].shape, (64,))
+
+            # Reload from disk on cache hit
+            v3_meta_2 = {}
+            ensure_strict_embeddings([p1, p2], cache_path, lambda: _V3FakeEngine(), v3_meta_out=v3_meta_2)
+            self.assertAlmostEqual(v3_meta_2["est_ages"][p2], 27.5, places=4)
+            self.assertTrue(np.allclose(v3_meta_1["peri_vecs"][p1], v3_meta_2["peri_vecs"][p1]))
+
+            # End-to-end main() invocation with --include-paper-protocols (mocked datasets & engine)
+            fg_items = []
+            fg_cache = {}
+            for s in range(10):
+                base = np.zeros(512, dtype=np.float32)
+                base[s] = 1.0
+                for k in range(3):
+                    fp = os.path.join(td, f"{s + 1:03d}A{5 + k * 10:02d}.JPG")
+                    _write_dummy_jpg(fp, s * 10 + k + 50)
+                    ortho = _unit_vec(rng.normal(size=512))
+                    ortho = _unit_vec(ortho - float(np.dot(ortho, base)) * base)
+                    fg_cache[fp] = _unit_vec(0.92 * base + 0.39 * ortho)
+                    fg_items.append({"subject_id": f"{s + 1:03d}", "age": 5 + k * 10, "path": fp})
+
+            a2c_pairs, a2c_cache = _make_separable_verification_data(n_per_fold=10, dim=512, seed=55)
+            c2c_pairs, c2c_cache = _make_separable_verification_data(n_per_fold=10, dim=512, seed=66)
+            all_cache = {**fg_cache, **a2c_cache, **c2c_cache}
+            all_qual = {k: 0.9 for k in all_cache}
+
+            def _fake_ensure(keys, cp, get_eng_fn, **kwargs):
+                return ({k: all_cache[k] for k in keys}, {k: all_qual.get(k, 1.0) for k in keys})
+
+            def _fake_verify(keys, c_dict, get_eng_fn, **kwargs):
+                return {"n_checked": 2, "min_cos": 1.0, "mean_cos": 1.0, "offending": []}
+
+            out_dir = os.path.join(td, "strict_out")
+            with (
+                mock.patch.object(strict_eval, "load_fgnet_loo", return_value=(fg_items, {"n_subjects": 10, "n_images": 30})),
+                mock.patch.object(strict_eval, "load_ecaf_verification_pairs", side_effect=[
+                    (a2c_pairs, {"total_pairs": len(a2c_pairs)}),
+                    (c2c_pairs, {"total_pairs": len(c2c_pairs)}),
+                ]),
+                mock.patch.object(strict_eval, "ensure_strict_embeddings", side_effect=_fake_ensure),
+                mock.patch.object(strict_eval, "verify_cache_integrity", side_effect=_fake_verify),
+                mock.patch.object(strict_eval, "load_lag_cohort_identities", return_value=set()),
+                mock.patch.object(strict_eval, "resolve_calibration_bundle", return_value=None),
+                mock.patch.object(strict_eval, "load_agedb30_official") as m_age,
+                mock.patch.object(strict_eval, "load_calfw_official") as m_calfw,
+                mock.patch.object(strict_eval, "load_fgnet_gallery") as m_fg,
+                mock.patch.object(strict_eval, "build_caf_dataset") as m_caf,
+                mock.patch.object(strict_eval, "build_ecaf_datasets") as m_ecaf,
+            ):
+                # Run with --suites agedb30_official --include-paper-protocols? Use --suites fgnet_loo?
+                # Test that --suites fgnet --include-paper-protocols adds fgnet_loo, ecaf_adult2child, ecaf_child2child:
+                m_fg.return_value = (
+                    {f"{s + 1:03d}": [(5, fg_items[s * 3]["path"])] for s in range(10)},
+                    [fg_items[s * 3 + 2] for s in range(10)],
+                )
+                with mock.patch.object(strict_eval, "validate_headline_scope_size", return_value=None):
+                    rc = strict_eval.main([
+                        "--engines", "antelopev2",
+                        "--suites", "fgnet",
+                        "--include-paper-protocols",
+                        "--bootstrap", "20",
+                        "--out", out_dir,
+                    ])
+                self.assertEqual(rc, 0)
+                self.assertFalse(m_age.called)
+                self.assertFalse(m_calfw.called)
+                self.assertFalse(m_caf.called)
+                self.assertFalse(m_ecaf.called)
+
+            summary_path = os.path.join(out_dir, "strict_summary.json")
+            self.assertTrue(os.path.isfile(summary_path))
+            import json
+            with open(summary_path, "r", encoding="utf-8") as fh:
+                rep = json.load(fh)
+            eng_res = rep["engines"]["antelopev2"]
+            self.assertIn("fgnet", eng_res["retrieval"])
+            self.assertIn("fgnet_loo", eng_res["retrieval"])
+            self.assertIn("ecaf_adult2child", eng_res["verification"])
+            self.assertIn("ecaf_child2child", eng_res["verification"])
+            self.assertEqual(eng_res["retrieval"]["fgnet_loo"]["scopes"]["default"]["modes"]["raw"]["with_near_duplicates"]["rank1"], 100.0)
+            self.assertEqual(eng_res["verification"]["ecaf_adult2child"]["mean_acc"], 100.0)
+            self.assertEqual(eng_res["verification"]["ecaf_child2child"]["mean_acc"], 100.0)
 
 
 if __name__ == "__main__":

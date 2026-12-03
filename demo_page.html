@@ -287,6 +287,8 @@
 
   .search-bar { display: flex; gap: 12px; align-items: end; margin-top: 16px; flex-wrap: wrap; }
   .search-bar .k-wrap { width: 130px; flex: 0 0 auto; }
+  .search-bar .gender-wrap { width: 130px; flex: 0 0 auto; }
+  .search-bar .age-wrap { width: 100px; flex: 0 0 auto; }
   .search-bar .selected-info { color: var(--muted); font-size: 13px; flex: 1 1 200px; align-self: center; }
 
   /* Messages */
@@ -750,7 +752,24 @@
                       <option value="5">Top 5</option>
                       <option value="10" selected>Top 10</option>
                       <option value="20">Top 20</option>
+                      <option value="50">Top 50</option>
                     </select>
+                  </div>
+                  <div class="gender-wrap">
+                    <label for="searchGender">Gender filter</label>
+                    <select id="searchGender" name="gender">
+                      <option value="" selected>Any</option>
+                      <option value="male">Male</option>
+                      <option value="female">Female</option>
+                    </select>
+                  </div>
+                  <div class="age-wrap">
+                    <label for="searchMinAge">Min age</label>
+                    <input type="number" id="searchMinAge" name="min_age" min="0" max="120" inputmode="numeric" placeholder="Any">
+                  </div>
+                  <div class="age-wrap">
+                    <label for="searchMaxAge">Max age</label>
+                    <input type="number" id="searchMaxAge" name="max_age" min="0" max="120" inputmode="numeric" placeholder="Any">
                   </div>
                   <button type="submit" id="searchBtn">Search</button>
                   <span class="selected-info" id="selectedInfo"></span>
@@ -1191,6 +1210,9 @@ const searchError = document.getElementById("searchError");
 const searchResults = document.getElementById("searchResults");
 const uploadInput = document.getElementById("uploadInput");
 const searchKSelect = document.getElementById("searchK");
+const searchGenderSelect = document.getElementById("searchGender");
+const searchMinAgeInput = document.getElementById("searchMinAge");
+const searchMaxAgeInput = document.getElementById("searchMaxAge");
 const queryPreviewWrap = document.getElementById("queryPreviewWrap");
 const queryPreviewImg = document.getElementById("queryPreviewImg");
 const queryPreviewName = document.getElementById("queryPreviewName");
@@ -1471,6 +1493,12 @@ async function doSearch(ev) {
   const fd = new FormData();
   fd.append("file", blob, filename);
   fd.append("k", String(kVal));
+  const genderVal = searchGenderSelect ? searchGenderSelect.value.trim() : "";
+  const minAgeVal = searchMinAgeInput ? searchMinAgeInput.value.trim() : "";
+  const maxAgeVal = searchMaxAgeInput ? searchMaxAgeInput.value.trim() : "";
+  if (genderVal) fd.append("gender", genderVal);
+  if (minAgeVal !== "") fd.append("min_age", minAgeVal);
+  if (maxAgeVal !== "") fd.append("max_age", maxAgeVal);
   try {
     const r = await fetch("/api/search", { method: "POST", body: fd });
     const data = await readJson(r);

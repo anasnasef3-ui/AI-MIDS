@@ -94,11 +94,15 @@ DEFAULT_CALFW_ROOT = os.path.join(ASSETS_DIR, "calfw")
 DEFAULT_FGNET_ROOT = os.path.join(ASSETS_DIR, "FGNET", "images")
 DEFAULT_CAF_ROOT = os.path.join(ASSETS_DIR, "CAF")
 DEFAULT_ECAF_ROOT = os.path.join(ASSETS_DIR, "ECAF")
+DEFAULT_ECAF_PAIRS_DIR = os.path.join(DEFAULT_ECAF_ROOT, "image_pairs")
+DEFAULT_ECAF_IMG_DIR = os.path.join(DEFAULT_ECAF_ROOT, "image_data", "img_ffhq")
 DEFAULT_CACD_ZIP = os.path.join(os.path.dirname(MAIN_DIR), "training", "custom_model-20261114T121928Z-1-001.zip")
 DEFAULT_CACD_MEMBER = "custom_model/split_manifest_v2.csv.gz"
 
 ALLOWED_ENGINES = ("aimids_crossage", "antelopev2", "aimids_ft", "buffalo_l")
-ALLOWED_SUITES = ("agedb30_official", "calfw", "fgnet", "caf", "ecaf")
+CORE_SUITES = ("agedb30_official", "calfw", "fgnet", "caf", "ecaf")
+PAPER_SUITES = ("fgnet_loo", "ecaf_adult2child", "ecaf_child2child")
+ALLOWED_SUITES = CORE_SUITES + PAPER_SUITES
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp")
 NEAR_DUP_COS_THRESHOLD = 0.97
 CACHE_VERIFY_MIN_COS = 0.995
@@ -153,9 +157,15 @@ def get_cache_path(
     engine_name: str,
     use_tta: bool,
     onnx_path: Optional[str] = None,
+    model_tag: Optional[str] = None,
 ) -> str:
-    """Matches evaluate.get_cache_path() for standard datasets."""
-    onnx_tag = f"_{sanitize_onnx_stem(onnx_path)}" if onnx_path else ""
+    """Matches evaluate.get_cache_path() for standard datasets, with optional strict model_tag."""
+    if onnx_path:
+        onnx_tag = f"_{sanitize_onnx_stem(onnx_path)}"
+    elif model_tag:
+        onnx_tag = f"_{model_tag}"
+    else:
+        onnx_tag = ""
     tta_tag = "_tta" if use_tta else ""
     fname = f"bench_cache_{dataset_name.lower()}_{engine_name.lower()}{onnx_tag}{tta_tag}.npz"
     return os.path.join(cache_dir, fname)
@@ -166,12 +176,68 @@ def get_agedb_official_cache_path(
     engine_name: str,
     use_tta: bool,
     onnx_path: Optional[str] = None,
+    model_tag: Optional[str] = None,
 ) -> str:
     """Builds the isolated cache path for agedb30_official tar embeddings."""
-    onnx_tag = f"_{sanitize_onnx_stem(onnx_path)}" if onnx_path else ""
+    if onnx_path:
+        onnx_tag = f"_{sanitize_onnx_stem(onnx_path)}"
+    elif model_tag:
+        onnx_tag = f"_{model_tag}"
+    else:
+        onnx_tag = ""
     tta_tag = "_tta" if use_tta else ""
     fname = f"strict_cache_agedb30_official_{engine_name.lower()}{onnx_tag}{tta_tag}.npz"
     return os.path.join(cache_dir, fname)
+
+
+def get_v3_meta_path(cache_path: str) -> str:
+    """Returns sibling sidecar path for est_age and peri_vec arrays."""
+    stem, _ = os.path.splitext(cache_path)
+    return f"{stem}_v3meta.npz"
+
+
+def resolve_strict_cache_tag(
+    engine_name: str,
+    onnx_path: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Resolves the active Branch B ONNX path and an isolation cache tag so promoted
+    models (e.g. aimids_adaface_ir101_child_ft.onnx) never read or overwrite
+    legacy pre-child_ft caches silently.
+    """
+    eng = engine_name.lower()
+    if eng not in ("aimids_crossage", "aimids_ft"):
+        return onnx_path, None
+    if onnx_path is not None:
+        return onnx_path, None
+
+    eff_onnx: Optional[str] = None
+    env_path = os.environ.get("AIMIDS_ONNX_PATH", "").strip()
+    if env_path:
+        cand = os.path.abspath(env_path)
+        if os.path.isfile(cand):
+            eff_onnx = cand
+    else:
+        for fname in ("aimids_adaface_ir101_child_ft.onnx", "aimids_adaface_ir101_ft.onnx"):
+            for cand in (
+                os.path.join(ARC_DIR, "pretrained", fname),
+                os.path.join(ARC_DIR, fname),
+                os.path.abspath(os.path.join(ARC_DIR, "..", "..", "checkpoints", fname)),
+            ):
+                if os.path.isfile(cand):
+                    eff_onnx = os.path.abspath(cand)
+                    break
+            if eff_onnx is not None:
+                break
+
+    if eff_onnx is None:
+        return None, None
+
+    if os.path.basename(eff_onnx).lower() == "aimids_adaface_ir101_ft.onnx":
+        return eff_onnx, None
+
+    sha8 = compute_file_sha256(eff_onnx)[:8]
+    return eff_onnx, f"{sanitize_onnx_stem(eff_onnx)}_{sha8}"
 
 
 def resolve_calibration_bundle(engine_name: str, onnx_path: Optional[str] = None) -> Optional[CalibrationBundle]:
@@ -334,9 +400,19 @@ def collect_provenance(
         ort_ver = "not_loaded"
 
     antelope_dir = os.path.expanduser("~/.insightface/models/antelopev2")
+    adaface_child_ft = os.path.join(ARC_DIR, "pretrained", "aimids_adaface_ir101_child_ft.onnx")
     adaface_default = os.path.join(ARC_DIR, "pretrained", "aimids_adaface_ir101_ft.onnx")
     glint_onnx = os.path.join(antelope_dir, "glintr100.onnx")
     scrfd_onnx = os.path.join(antelope_dir, "scrfd_10g_bnkps.onnx")
+
+    resolved_branch_b = {}
+    for eng in engines:
+        eff_onnx, ctag = resolve_strict_cache_tag(eng, onnx_path=onnx_path)
+        resolved_branch_b[eng] = {
+            "path": eff_onnx,
+            "sha256": sha256_file_if_exists(eff_onnx),
+            "cache_tag": ctag,
+        }
 
     bundle_hashes = {}
     for eng in engines:
@@ -359,7 +435,12 @@ def collect_provenance(
             "faiss": getattr(faiss, "__version__", "unknown"),
         },
         "engine_providers": engine_providers,
+        "resolved_branch_b_onnx": resolved_branch_b,
         "model_artifacts": {
+            "aimids_adaface_ir101_child_ft_onnx": {
+                "path": adaface_child_ft,
+                "sha256": sha256_file_if_exists(adaface_child_ft),
+            },
             "aimids_adaface_ir101_ft_onnx": {
                 "path": adaface_default,
                 "sha256": sha256_file_if_exists(adaface_default),
@@ -821,6 +902,170 @@ def build_ecaf_datasets(
     }
 
 
+def load_fgnet_loo(
+    root: str = DEFAULT_FGNET_ROOT,
+    expected_ids: Optional[int] = 82,
+    expected_images: Optional[int] = 1002,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Loads the full FG-NET Leave-One-Out (LOO) protocol (82 subjects, 1,002 images).
+    Scans `root` non-recursively so sibling directories (e.g. images_aligned) are ignored.
+    """
+    if not os.path.isdir(root):
+        raise GuardError(f"FG-NET images directory not found: {root}")
+
+    pattern = re.compile(r"^(\d+)[aA](\d+)")
+    by_subject: Dict[str, List[Tuple[int, str]]] = defaultdict(list)
+
+    for fname in sorted(os.listdir(root)):
+        full_path = os.path.join(root, fname)
+        if not os.path.isfile(full_path):
+            continue
+        stem, ext = os.path.splitext(fname)
+        if ext.lower() not in IMAGE_EXTS:
+            continue
+        m = pattern.match(stem)
+        if m:
+            subj_id = m.group(1)
+            age = int(m.group(2))
+            by_subject[subj_id].append((age, full_path))
+
+    items: List[Dict[str, Any]] = []
+    counts_per_subj: List[int] = []
+    for subj_id in sorted(by_subject.keys()):
+        subj_photos = sorted(by_subject[subj_id], key=lambda x: (x[0], x[1]))
+        counts_per_subj.append(len(subj_photos))
+        for age, fp in subj_photos:
+            items.append({
+                "subject_id": subj_id,
+                "age": age,
+                "path": fp,
+            })
+
+    n_subjects = len(by_subject)
+    n_images = len(items)
+    if n_subjects == 0 or n_images == 0:
+        raise GuardError(f"FG-NET LOO found 0 valid images in {root}")
+    if expected_ids is not None and n_subjects != int(expected_ids):
+        raise GuardError(
+            f"FG-NET LOO subject count guard failed: expected {expected_ids}, got {n_subjects}"
+        )
+    if expected_images is not None and n_images != int(expected_images):
+        raise GuardError(
+            f"FG-NET LOO image count guard failed: expected {expected_images}, got {n_images}"
+        )
+    min_per_subj = min(counts_per_subj)
+    if min_per_subj < 2:
+        raise GuardError(f"FG-NET LOO requires >= 2 images per subject, got min={min_per_subj}")
+
+    meta = {
+        "root": root,
+        "n_subjects": n_subjects,
+        "n_images": n_images,
+        "min_images_per_subject": min_per_subj,
+        "max_images_per_subject": max(counts_per_subj),
+    }
+    print(
+        f"[FG-NET LOO] Loaded {n_subjects} IDs / {n_images} images "
+        f"({min_per_subj}..{meta['max_images_per_subject']} imgs/ID) from {root}"
+    )
+    return items, meta
+
+
+def load_ecaf_verification_pairs(
+    pairs_path: str,
+    img_dir: str = DEFAULT_ECAF_IMG_DIR,
+    protocol_name: str = "ecaf_pairs",
+    expected_total: Optional[int] = None,
+    expected_per_fold: Optional[int] = None,
+    cohort_ids: Optional[Set[str]] = None,
+) -> Tuple[List[Tuple[str, str, int, int]], Dict[str, Any]]:
+    """
+    Loads an official ECAF 1:1 verification pairs file (`adult2child.txt` or `child2child.txt`)
+    from D:\\GRAD\\Assets\\ECAF\\image_pairs\\ with strict fold/balance/existence guards.
+    """
+    if not os.path.isfile(pairs_path):
+        raise GuardError(f"ECAF pairs file not found: {pairs_path}")
+    if not os.path.isdir(img_dir):
+        raise GuardError(f"ECAF image directory not found: {img_dir}")
+
+    raw_rows: List[Tuple[str, str, int]] = []
+    with open(pairs_path, "r", encoding="utf-8", errors="replace") as f:
+        for line_no, line in enumerate(f, 1):
+            ln = line.strip()
+            if not ln:
+                continue
+            parts = [p.strip() for p in ln.split(",")]
+            if len(parts) != 3 or parts[2] not in ("0", "1"):
+                raise GuardError(f"Malformed line {line_no} in {pairs_path}: '{ln}'")
+            raw_rows.append((parts[0], parts[1], int(parts[2])))
+
+    total = len(raw_rows)
+    if total == 0 or total % 10 != 0:
+        raise GuardError(f"{protocol_name} pair count must be positive and divisible by 10, got {total}")
+    if expected_total is not None and total != int(expected_total):
+        raise GuardError(f"{protocol_name} pair count guard failed: expected {expected_total}, got {total}")
+
+    per_fold = total // 10
+    if expected_per_fold is not None and per_fold != int(expected_per_fold):
+        raise GuardError(f"{protocol_name} per-fold guard failed: expected {expected_per_fold}, got {per_fold}")
+    if per_fold % 2 != 0:
+        raise GuardError(f"{protocol_name} per-fold count must be even, got {per_fold}")
+
+    pairs: List[Tuple[str, str, int, int]] = []
+    unique_paths: Set[str] = set()
+    unique_ids: Set[str] = set()
+    fold_counts: List[Dict[str, int]] = [{"fold": f, "genuine": 0, "impostor": 0} for f in range(10)]
+
+    for idx, (fn_a, fn_b, is_same) in enumerate(raw_rows):
+        fold_idx = idx // per_fold
+        pa = os.path.join(img_dir, os.path.basename(fn_a))
+        pb = os.path.join(img_dir, os.path.basename(fn_b))
+        if not os.path.isfile(pa):
+            raise GuardError(f"{protocol_name} missing image: {pa}")
+        if not os.path.isfile(pb):
+            raise GuardError(f"{protocol_name} missing image: {pb}")
+        pairs.append((pa, pb, is_same, fold_idx))
+        unique_paths.add(pa)
+        unique_paths.add(pb)
+        if is_same == 1:
+            fold_counts[fold_idx]["genuine"] += 1
+        else:
+            fold_counts[fold_idx]["impostor"] += 1
+
+        for fn in (os.path.basename(fn_a), os.path.basename(fn_b)):
+            m = re.match(r"^(.+)_(child|adult)_(\d+)\.", fn, flags=re.IGNORECASE)
+            raw_id = m.group(1).replace("_", " ") if m else os.path.splitext(fn)[0]
+            norm_id = normalize_identity(raw_id)
+            if norm_id:
+                unique_ids.add(norm_id)
+
+    half_fold = per_fold // 2
+    for fc in fold_counts:
+        if fc["genuine"] != half_fold or fc["impostor"] != half_fold:
+            raise GuardError(
+                f"{protocol_name} fold {fc['fold']} balance guard failed: "
+                f"expected {half_fold}+{half_fold}, got {fc['genuine']}+{fc['impostor']}"
+            )
+
+    eff_cohort = set(cohort_ids) if cohort_ids is not None else load_lag_cohort_identities()
+    meta = {
+        "pairs_path": pairs_path,
+        "img_dir": img_dir,
+        "total_pairs": total,
+        "unique_images": len(unique_paths),
+        "unique_identities": len(unique_ids),
+        "cohort_overlap_count": len(unique_ids & eff_cohort),
+        "fold_counts": fold_counts,
+    }
+    print(
+        f"[{protocol_name}] Verified {total} pairs ({total // 2}+{total // 2} across 10 folds), "
+        f"{len(unique_paths)} unique images, {len(unique_ids)} unique IDs "
+        f"(cohort overlap={meta['cohort_overlap_count']})."
+    )
+    return pairs, meta
+
+
 # ---------------------------------------------------------------------------
 # Image Reading, Embedding Cache & Live Integrity Check
 # ---------------------------------------------------------------------------
@@ -848,21 +1093,94 @@ def read_bgr_image(
     return cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
 
 
+def load_v3_meta_cache(cache_path: str) -> Tuple[Dict[str, float], Dict[str, np.ndarray]]:
+    """Loads optional est_age and peri_vec sidecar arrays if present."""
+    meta_path = get_v3_meta_path(cache_path)
+    if not os.path.isfile(meta_path):
+        return {}, {}
+    try:
+        est_ages: Dict[str, float] = {}
+        peri_vecs: Dict[str, np.ndarray] = {}
+        with np.load(meta_path, allow_pickle=False) as d:
+            paths = d["paths"].tolist()
+            if "est_ages" in d:
+                for p, ea in zip(paths, d["est_ages"]):
+                    eaf = float(ea)
+                    if np.isfinite(eaf):
+                        est_ages[str(p)] = eaf
+            if "peri_vecs" in d and "has_peri" in d:
+                for p, pv, hp in zip(paths, d["peri_vecs"], d["has_peri"]):
+                    if hp:
+                        arr = np.asarray(pv, dtype=np.float32).reshape(-1)
+                        if arr.size > 0 and np.all(np.isfinite(arr)):
+                            peri_vecs[str(p)] = arr
+        return est_ages, peri_vecs
+    except Exception:
+        return {}, {}
+
+
+def save_v3_meta_cache(
+    cache_path: str,
+    keys: Sequence[str],
+    est_age_dict: Dict[str, float],
+    peri_dict: Dict[str, np.ndarray],
+) -> None:
+    """Saves optional est_age and peri_vec arrays to a sibling _v3meta.npz sidecar."""
+    if not est_age_dict and not peri_dict:
+        return
+    ordered = sorted(set(keys) | set(est_age_dict.keys()) | set(peri_dict.keys()))
+    if not ordered:
+        return
+    dim = 1024
+    for v in peri_dict.values():
+        arr = np.asarray(v, dtype=np.float32).reshape(-1)
+        if arr.size > 0:
+            dim = int(arr.size)
+            break
+
+    ea_arr = np.full(len(ordered), np.nan, dtype=np.float32)
+    peri_arr = np.zeros((len(ordered), dim), dtype=np.float32)
+    has_peri = np.zeros(len(ordered), dtype=bool)
+    for i, k in enumerate(ordered):
+        if k in est_age_dict and est_age_dict[k] is not None and np.isfinite(est_age_dict[k]):
+            ea_arr[i] = float(est_age_dict[k])
+        pv = peri_dict.get(k)
+        if pv is not None:
+            arr = np.asarray(pv, dtype=np.float32).reshape(-1)
+            if arr.size == dim and np.all(np.isfinite(arr)):
+                peri_arr[i] = arr
+                has_peri[i] = True
+
+    meta_path = get_v3_meta_path(cache_path)
+    np.savez_compressed(
+        meta_path,
+        paths=np.array(ordered),
+        est_ages=ea_arr,
+        peri_vecs=peri_arr,
+        has_peri=has_peri,
+    )
+
+
 def ensure_strict_embeddings(
     keys: Iterable[str],
     cache_path: str,
     get_engine_fn: Callable[[], Any],
     tar_handle: Optional[tarfile.TarFile] = None,
     tar_map: Optional[Dict[str, tarfile.TarInfo]] = None,
+    v3_meta_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Optional[np.ndarray]], Dict[str, float]]:
     """Loads disk cache and embeds only missing keys (supports both file paths and agedbtar:// keys)."""
     unique_keys = sorted(set(keys))
     cache_dict = load_cache(cache_path)
     quality_dict = load_quality_cache(cache_path)
+    est_age_dict, peri_dict = load_v3_meta_cache(cache_path)
 
     missing = [k for k in unique_keys if k not in cache_dict]
     if not missing:
         print(f">> Cache hit: all {len(unique_keys)} images loaded from {os.path.basename(cache_path)}")
+        if v3_meta_out is not None:
+            v3_meta_out["est_ages"] = est_age_dict
+            v3_meta_out["peri_vecs"] = peri_dict
         return cache_dict, quality_dict
 
     parent_dir = os.path.dirname(os.path.abspath(cache_path))
@@ -885,6 +1203,12 @@ def ensure_strict_embeddings(
                     if emb_res is not None and "embedding" in emb_res and emb_res["embedding"] is not None:
                         cache_dict[key] = np.asarray(emb_res["embedding"], dtype=np.float32).reshape(-1)
                         quality_dict[key] = float(extract_face_quality(engine, img, emb_res))
+                        ea = emb_res.get("est_age")
+                        if ea is not None and np.isfinite(float(ea)):
+                            est_age_dict[key] = float(ea)
+                        pv = _safe_unit_vec(emb_res.get("peri_vec"))
+                        if pv is not None:
+                            peri_dict[key] = pv
                     else:
                         cache_dict[key] = None
             except Exception:
@@ -900,9 +1224,14 @@ def ensure_strict_embeddings(
                     flush=True,
                 )
                 save_cache(cache_path, cache_dict, quality_dict=quality_dict)
+                save_v3_meta_cache(cache_path, list(cache_dict.keys()), est_age_dict, peri_dict)
     finally:
         save_cache(cache_path, cache_dict, quality_dict=quality_dict)
+        save_v3_meta_cache(cache_path, list(cache_dict.keys()), est_age_dict, peri_dict)
 
+    if v3_meta_out is not None:
+        v3_meta_out["est_ages"] = est_age_dict
+        v3_meta_out["peri_vecs"] = peri_dict
     return cache_dict, quality_dict
 
 
@@ -1268,6 +1597,228 @@ def _summarize_retrieval_view(
     return out
 
 
+def evaluate_fgnet_loo(
+    items: Sequence[Dict[str, Any]],
+    cache: Dict[str, Optional[np.ndarray]],
+    bootstrap_n: int = 2000,
+    seed: int = 0,
+    near_dup_threshold: float = NEAR_DUP_COS_THRESHOLD,
+    sha256_cache: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Dict[str, Any]]]]:
+    """
+    Evaluates FG-NET Leave-One-Out (82 IDs / 1,002 images) 1:N raw 1-NN cosine identification.
+    Each image probes against the remaining 1,001 images (self excluded).
+    Reports both `with_near_duplicates` (full 1,002-probe paper protocol) and `clean`
+    (excluding probes with same-ID SHA-256 or cosine >= 0.97 near-duplicate mates).
+    """
+    if not items:
+        raise GuardError("FG-NET LOO item list is empty")
+
+    hash_memo = sha256_cache if sha256_cache is not None else {}
+
+    def _get_sha(path: str) -> str:
+        norm_p = os.path.normcase(os.path.abspath(path))
+        digest = hash_memo.get(norm_p)
+        if digest is None:
+            digest = compute_file_sha256(path)
+            hash_memo[norm_p] = digest
+        return digest
+
+    n_items = len(items)
+    subjs = [str(it["subject_id"]) for it in items]
+    paths = [it["path"] for it in items]
+    shas = [_get_sha(p) for p in paths]
+
+    hash_to_subjects: Dict[str, Set[str]] = defaultdict(set)
+    hash_to_paths: Dict[str, Set[str]] = defaultdict(set)
+    subj_to_indices: Dict[str, List[int]] = defaultdict(list)
+    for idx, (sid, p, dig) in enumerate(zip(subjs, paths, shas)):
+        hash_to_subjects[dig].add(sid)
+        hash_to_paths[dig].add(p)
+        subj_to_indices[sid].append(idx)
+
+    colliding_hashes = sorted(d for d, sids in hash_to_subjects.items() if len(sids) > 1)
+    cross_id_collisions = {
+        "count": len(colliding_hashes),
+        "samples": [
+            {
+                "sha256": d,
+                "subject_ids": sorted(hash_to_subjects[d])[:5],
+                "sample_paths": sorted(hash_to_paths[d])[:5],
+            }
+            for d in colliding_hashes[:10]
+        ],
+    }
+
+    vecs: List[Optional[np.ndarray]] = [_safe_unit_vec(cache.get(p)) for p in paths]
+    valid_global_idxs = [i for i, v in enumerate(vecs) if v is not None]
+    global_to_valid = {g: v_i for v_i, g in enumerate(valid_global_idxs)}
+
+    if valid_global_idxs:
+        mat = np.stack([vecs[i] for i in valid_global_idxs]).astype(np.float32)  # type: ignore[arg-type]
+        sim_mat = np.clip(mat @ mat.T, -1.0, 1.0)
+    else:
+        sim_mat = np.empty((0, 0), dtype=np.float32)
+
+    valid_subj_rows: Dict[str, np.ndarray] = {}
+    for sid, g_idxs in subj_to_indices.items():
+        rows = [global_to_valid[g] for g in g_idxs if g in global_to_valid]
+        valid_subj_rows[sid] = np.array(rows, dtype=np.int64)
+
+    all_sids = sorted(subj_to_indices.keys())
+    enrolled_sids = [sid for sid in all_sids if valid_subj_rows[sid].size > 0]
+    gallery_ids_total = len(all_sids)
+    gallery_ids_enrolled = len(enrolled_sids)
+
+    n_exact_dup_mates = 0
+    n_near_dup_excluded = 0
+    records_all: List[Dict[str, Any]] = []
+    probe_map_raw: Dict[str, Dict[str, Any]] = {}
+
+    for i in range(n_items):
+        sid_i = subjs[i]
+        p_i = paths[i]
+        sha_i = shas[i]
+        pkey = _make_probe_key(sid_i, p_i)
+        v_row = global_to_valid.get(i)
+
+        has_exact_mate = any(
+            j != i and shas[j] == sha_i for j in subj_to_indices[sid_i]
+        )
+        if has_exact_mate:
+            n_exact_dup_mates += 1
+
+        if v_row is None:
+            rec = {
+                "subject_id": sid_i,
+                "probe_key": pkey,
+                "is_near_dup": False,
+                "failed_probe_detect": True,
+                "age_bucket": None,
+                "hit_1": False,
+                "hit_5": False,
+                "hit_10": False,
+                "hit_5_image": False,
+                "hit_10_image": False,
+                "is_strong": False,
+                "is_possible_plus": False,
+            }
+            records_all.append(rec)
+            probe_map_raw[pkey] = {
+                "hit_1": False,
+                "is_exact_dup": has_exact_mate,
+                "is_near_dup": False,
+            }
+            continue
+
+        row_sims = sim_mat[v_row].copy()
+        row_sims[v_row] = -2.0  # Leave-one-out: exclude self
+
+        # Check near-dup against other images of the same subject
+        same_rows = valid_subj_rows[sid_i]
+        other_same_rows = same_rows[same_rows != v_row]
+        is_near_dup = False
+        if other_same_rows.size > 0:
+            max_same_cos = float(np.max(row_sims[other_same_rows]))
+            if max_same_cos >= near_dup_threshold:
+                is_near_dup = True
+                n_near_dup_excluded += 1
+
+        # Image-level ranking over all remaining valid gallery images
+        img_order = np.argsort(row_sims)[::-1]
+        top1_g = valid_global_idxs[int(img_order[0])] if img_order.size > 0 and row_sims[img_order[0]] > -1.5 else None
+        hit_1 = bool(top1_g is not None and subjs[top1_g] == sid_i)
+        top5_imgs = [valid_global_idxs[int(k)] for k in img_order[:5] if row_sims[k] > -1.5]
+        top10_imgs = [valid_global_idxs[int(k)] for k in img_order[:10] if row_sims[k] > -1.5]
+        hit_5_image = any(subjs[g] == sid_i for g in top5_imgs)
+        hit_10_image = any(subjs[g] == sid_i for g in top10_imgs)
+
+        # Subject-level 1-NN ranking (max similarity across remaining images of each subject)
+        subj_scores: List[Tuple[float, str]] = []
+        target_best_sim = -1.0
+        for cand_sid in enrolled_sids:
+            c_rows = valid_subj_rows[cand_sid]
+            if cand_sid == sid_i:
+                c_rows = c_rows[c_rows != v_row]
+            if c_rows.size == 0:
+                continue
+            sc_val = float(np.max(row_sims[c_rows]))
+            if cand_sid == sid_i:
+                target_best_sim = sc_val
+            subj_scores.append((sc_val, cand_sid))
+
+        subj_scores.sort(key=lambda x: x[0], reverse=True)
+        top_sids = [s for _, s in subj_scores[:10]]
+        hit_1_subj = bool(top_sids and top_sids[0] == sid_i)
+        hit_5 = bool(sid_i in top_sids[:5])
+        hit_10 = bool(sid_i in top_sids[:10])
+        is_strong = bool(hit_10 and target_best_sim >= 0.36)
+        is_possible_plus = bool(hit_10 and target_best_sim >= 0.26)
+
+        rec = {
+            "subject_id": sid_i,
+            "probe_key": pkey,
+            "is_near_dup": is_near_dup,
+            "failed_probe_detect": False,
+            "age_bucket": None,
+            "hit_1": hit_1_subj and hit_1,
+            "hit_5": hit_5,
+            "hit_10": hit_10,
+            "hit_5_image": hit_5_image,
+            "hit_10_image": hit_10_image,
+            "is_strong": is_strong,
+            "is_possible_plus": is_possible_plus,
+        }
+        records_all.append(rec)
+        probe_map_raw[pkey] = {
+            "hit_1": rec["hit_1"],
+            "is_exact_dup": has_exact_mate,
+            "is_near_dup": is_near_dup,
+        }
+
+    def _summarize_loo_view(recs: Sequence[Dict[str, Any]], near_excl: int) -> Dict[str, Any]:
+        view = _summarize_retrieval_view(
+            recs,
+            gallery_ids_total=gallery_ids_total,
+            gallery_ids_enrolled=gallery_ids_enrolled,
+            n_exact_dup_excluded=n_exact_dup_mates,
+            n_near_dup_excluded=near_excl,
+            bootstrap_n=bootstrap_n,
+            seed=seed,
+            compute_age_buckets=False,
+        )
+        n_p = len(recs)
+        denom = float(n_p) if n_p > 0 else 1.0
+        view["top5_image"] = (sum(1 for r in recs if r["hit_5_image"]) / denom) * 100.0 if n_p else 0.0
+        view["top10_image"] = (sum(1 for r in recs if r["hit_10_image"]) / denom) * 100.0 if n_p else 0.0
+        return view
+
+    clean_records = [r for r in records_all if not r["is_near_dup"]]
+    clean_view = _summarize_loo_view(clean_records, n_near_dup_excluded)
+    near_dup_view = _summarize_loo_view(records_all, 0)
+
+    summary = {
+        "protocol_type": "leave_one_out_1nn",
+        "gallery_ids_total": gallery_ids_total,
+        "total_probes_raw": n_items,
+        "n_exact_dup_excluded": n_exact_dup_mates,
+        "n_near_dup_excluded": n_near_dup_excluded,
+        "cross_id_byte_collisions": cross_id_collisions,
+        "modes": {
+            "raw": {
+                "skipped": False,
+                "clean": clean_view,
+                "with_near_duplicates": near_dup_view,
+            },
+            "calibrated": {
+                "skipped": True,
+                "skip_reason": "FG-NET Leave-One-Out paper protocol uses raw 1:N 1-NN cosine matching",
+            },
+        },
+    }
+    return summary, {"raw": probe_map_raw}
+
+
 def evaluate_retrieval_scope(
     gallery_by_id: Dict[str, List[Tuple[Optional[int], str]]],
     probes: Sequence[Dict[str, Any]],
@@ -1281,6 +1832,8 @@ def evaluate_retrieval_scope(
     near_dup_threshold: float = NEAR_DUP_COS_THRESHOLD,
     compute_age_buckets: bool = False,
     sha256_cache: Optional[Dict[str, str]] = None,
+    est_age_cache: Optional[Dict[str, float]] = None,
+    peri_cache: Optional[Dict[str, np.ndarray]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Dict[str, Any]]]]:
     """
     Evaluates one 1:N retrieval scope through FaceStore(":memory:") in both 'raw' and
@@ -1413,6 +1966,8 @@ def evaluate_retrieval_scope(
                     if vec is None:
                         continue
                     q_val = _clamp_quality(quality_cache.get(path, 1.0))
+                    ea_val = est_age_cache.get(path) if est_age_cache is not None else None
+                    pv_val = peri_cache.get(path) if peri_cache is not None else None
                     store.add_photo(
                         pid,
                         vec,
@@ -1420,6 +1975,8 @@ def evaluate_retrieval_scope(
                         age=age,
                         model=store_model,
                         quality=q_val,
+                        est_age=ea_val,
+                        peri_vec=pv_val,
                     )
                     added += 1
                 if added > 0:
@@ -1456,6 +2013,8 @@ def evaluate_retrieval_scope(
                     is_possible_plus = False
                 else:
                     q_probe = _clamp_quality(quality_cache.get(item["path"], 1.0))
+                    probe_ea = est_age_cache.get(item["path"]) if est_age_cache is not None else None
+                    probe_pv = peri_cache.get(item["path"]) if peri_cache is not None else None
                     hits = store.search(
                         emb_p,
                         k=10,
@@ -1463,6 +2022,8 @@ def evaluate_retrieval_scope(
                         model=store_model,
                         probe_quality=q_probe,
                         age_gap=None,
+                        probe_est_age=probe_ea,
+                        probe_peri_vec=probe_pv,
                     )
                     hit_pids = [h["person_id"] for h in hits]
                     hit_1 = bool(hit_pids and hit_pids[0] == target_pid)
@@ -1549,6 +2110,7 @@ def build_pairwise_comparisons(
 
     retrieval_targets = (
         ("fgnet", "default"),
+        ("fgnet_loo", "default"),
         ("caf", "fully_unseen"),
         ("caf", "model_strict"),
         ("ecaf_official", "model_strict"),
@@ -1563,7 +2125,7 @@ def build_pairwise_comparisons(
         art_b = artifacts_by_engine[eng_b]
 
         verif_cmp: Dict[str, Any] = {}
-        for vsuite in ("agedb30_official", "calfw"):
+        for vsuite in ("agedb30_official", "calfw", "ecaf_adult2child", "ecaf_child2child"):
             va = art_a["verification_oof"].get(vsuite)
             vb = art_b["verification_oof"].get(vsuite)
             if va is not None and vb is not None:
@@ -1631,10 +2193,14 @@ def _run_engine_suites(
     calfw_bundle_data: Optional[Tuple[List[Tuple[str, str, int, int]], Dict[str, Any]]],
     fgnet_bundle_data: Optional[Tuple[Dict[str, List[Tuple[int, str]]], List[Dict[str, Any]]]],
     sha256_cache: Dict[str, str],
+    fgnet_loo_bundle_data: Optional[Tuple[List[Dict[str, Any]], Dict[str, Any]]] = None,
+    ecaf_adult2child_bundle_data: Optional[Tuple[List[Tuple[str, str, int, int]], Dict[str, Any]]] = None,
+    ecaf_child2child_bundle_data: Optional[Tuple[List[Tuple[str, str, int, int]], Dict[str, Any]]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Executes all requested suites for a single engine and releases engine resources before returning."""
     use_tta = engine_name != "buffalo_l"
     bundle = resolve_calibration_bundle(engine_name, onnx_path=onnx_path)
+    resolved_onnx, cache_model_tag = resolve_strict_cache_tag(engine_name, onnx_path=onnx_path)
 
     engine_holder: Dict[str, Any] = {"engine": None, "providers": {}}
 
@@ -1650,10 +2216,13 @@ def _run_engine_suites(
         "use_tta": use_tta,
         "requested_gpu": use_gpu,
         "onnx_path": onnx_path,
+        "resolved_branch_b_onnx": resolved_onnx,
+        "cache_model_tag": cache_model_tag,
         "calibration_bundle_loaded": bundle is not None,
         "verification": {},
         "retrieval": {},
         "cache_integrity": {},
+        "cache_paths": {},
     }
     artifacts = {
         "verification_oof": {},
@@ -1665,7 +2234,10 @@ def _run_engine_suites(
             assert agedb_bundle_data is not None
             raw_pairs, tar_map, proto_meta = agedb_bundle_data
             needed_keys = {k for a, b, _, _ in raw_pairs for k in (a, b)}
-            cache_path = get_agedb_official_cache_path(cache_dir, engine_name, use_tta, onnx_path=onnx_path)
+            cache_path = get_agedb_official_cache_path(
+                cache_dir, engine_name, use_tta, onnx_path=onnx_path, model_tag=cache_model_tag
+            )
+            engine_summary["cache_paths"]["agedb30_official"] = cache_path
             with tarfile.open(proto_meta["tar_path"], "r:") as tf:
                 cache, _ = ensure_strict_embeddings(
                     needed_keys,
@@ -1693,7 +2265,10 @@ def _run_engine_suites(
             assert calfw_bundle_data is not None
             raw_pairs, proto_meta = calfw_bundle_data
             needed_keys = {k for a, b, _, _ in raw_pairs for k in (a, b)}
-            cache_path = get_cache_path(cache_dir, "calfw", engine_name, use_tta, onnx_path=onnx_path)
+            cache_path = get_cache_path(
+                cache_dir, "calfw", engine_name, use_tta, onnx_path=onnx_path, model_tag=cache_model_tag
+            )
+            engine_summary["cache_paths"]["calfw"] = cache_path
             cache, _ = ensure_strict_embeddings(needed_keys, cache_path, get_engine)
             integrity = verify_cache_integrity(
                 needed_keys,
@@ -1713,8 +2288,12 @@ def _run_engine_suites(
             fg_gal, fg_probes = fgnet_bundle_data
             validate_headline_scope_size("fgnet:default", fg_gal)
             needed_keys = [p for items in fg_gal.values() for _, p in items] + [pr["path"] for pr in fg_probes]
-            cache_path = get_cache_path(cache_dir, "fgnet", engine_name, use_tta, onnx_path=onnx_path)
-            cache, q_cache = ensure_strict_embeddings(needed_keys, cache_path, get_engine)
+            cache_path = get_cache_path(
+                cache_dir, "fgnet", engine_name, use_tta, onnx_path=onnx_path, model_tag=cache_model_tag
+            )
+            engine_summary["cache_paths"]["fgnet"] = cache_path
+            v3_meta: Dict[str, Any] = {}
+            cache, q_cache = ensure_strict_embeddings(needed_keys, cache_path, get_engine, v3_meta_out=v3_meta)
             integrity = verify_cache_integrity(
                 needed_keys,
                 cache,
@@ -1734,10 +2313,40 @@ def _run_engine_suites(
                 seed=seed,
                 compute_age_buckets=True,
                 sha256_cache=sha256_cache,
+                est_age_cache=v3_meta.get("est_ages"),
+                peri_cache=v3_meta.get("peri_vecs"),
             )
             engine_summary["retrieval"]["fgnet"] = {"scopes": {"default": scope_res}}
             engine_summary["cache_integrity"]["fgnet"] = integrity
             artifacts["retrieval_probes"][("fgnet", "default")] = probe_map
+
+        if "fgnet_loo" in suites:
+            assert fgnet_loo_bundle_data is not None
+            loo_items, loo_meta = fgnet_loo_bundle_data
+            needed_keys = [it["path"] for it in loo_items]
+            cache_path = get_cache_path(
+                cache_dir, "fgnet", engine_name, use_tta, onnx_path=onnx_path, model_tag=cache_model_tag
+            )
+            engine_summary["cache_paths"]["fgnet_loo"] = cache_path
+            cache, _ = ensure_strict_embeddings(needed_keys, cache_path, get_engine)
+            integrity = verify_cache_integrity(
+                needed_keys,
+                cache,
+                get_engine,
+                verify_sample=verify_sample,
+                seed=seed,
+            )
+            loo_res, loo_probe_map = evaluate_fgnet_loo(
+                loo_items,
+                cache,
+                bootstrap_n=bootstrap_n,
+                seed=seed,
+                sha256_cache=sha256_cache,
+            )
+            loo_res["protocol"] = loo_meta
+            engine_summary["retrieval"]["fgnet_loo"] = {"scopes": {"default": loo_res}}
+            engine_summary["cache_integrity"]["fgnet_loo"] = integrity
+            artifacts["retrieval_probes"][("fgnet_loo", "default")] = loo_probe_map
 
         if "caf" in suites:
             if should_skip_caf(onnx_path, engine_name=engine_name):
@@ -1747,8 +2356,14 @@ def _run_engine_suites(
                 }
             else:
                 assert caf_bundle_data is not None
-                cache_path = get_cache_path(cache_dir, "caf", engine_name, use_tta, onnx_path=onnx_path)
-                cache, q_cache = ensure_strict_embeddings(caf_bundle_data["all_paths"], cache_path, get_engine)
+                cache_path = get_cache_path(
+                    cache_dir, "caf", engine_name, use_tta, onnx_path=onnx_path, model_tag=cache_model_tag
+                )
+                engine_summary["cache_paths"]["caf"] = cache_path
+                v3_meta = {}
+                cache, q_cache = ensure_strict_embeddings(
+                    caf_bundle_data["all_paths"], cache_path, get_engine, v3_meta_out=v3_meta
+                )
                 integrity = verify_cache_integrity(
                     caf_bundle_data["all_paths"],
                     cache,
@@ -1770,6 +2385,8 @@ def _run_engine_suites(
                         seed=seed,
                         compute_age_buckets=False,
                         sha256_cache=sha256_cache,
+                        est_age_cache=v3_meta.get("est_ages"),
+                        peri_cache=v3_meta.get("peri_vecs"),
                     )
                     scope_res["is_headline"] = sc["is_headline"]
                     scope_res["filtering"] = sc["filtering"]
@@ -1785,8 +2402,14 @@ def _run_engine_suites(
 
         if "ecaf" in suites:
             assert ecaf_bundle_data is not None
-            cache_path = get_cache_path(cache_dir, "ecaf", engine_name, use_tta, onnx_path=onnx_path)
-            cache, q_cache = ensure_strict_embeddings(ecaf_bundle_data["all_paths"], cache_path, get_engine)
+            cache_path = get_cache_path(
+                cache_dir, "ecaf", engine_name, use_tta, onnx_path=onnx_path, model_tag=cache_model_tag
+            )
+            engine_summary["cache_paths"]["ecaf"] = cache_path
+            v3_meta = {}
+            cache, q_cache = ensure_strict_embeddings(
+                ecaf_bundle_data["all_paths"], cache_path, get_engine, v3_meta_out=v3_meta
+            )
             integrity = verify_cache_integrity(
                 ecaf_bundle_data["all_paths"],
                 cache,
@@ -1812,6 +2435,8 @@ def _run_engine_suites(
                         seed=seed,
                         compute_age_buckets=False,
                         sha256_cache=sha256_cache,
+                        est_age_cache=v3_meta.get("est_ages"),
+                        peri_cache=v3_meta.get("peri_vecs"),
                     )
                     scope_res["is_headline"] = sc["is_headline"]
                     scope_res["filtering"] = sc["filtering"]
@@ -1825,6 +2450,33 @@ def _run_engine_suites(
                     "id_filtering": sub["id_filtering"],
                     "scopes": sub_scopes_out,
                 }
+
+        for ecaf_ver_key, ecaf_ver_data in (
+            ("ecaf_adult2child", ecaf_adult2child_bundle_data),
+            ("ecaf_child2child", ecaf_child2child_bundle_data),
+        ):
+            if ecaf_ver_key not in suites:
+                continue
+            assert ecaf_ver_data is not None
+            raw_pairs, proto_meta = ecaf_ver_data
+            needed_keys = {k for a, b, _, _ in raw_pairs for k in (a, b)}
+            cache_path = get_cache_path(
+                cache_dir, "ecaf", engine_name, use_tta, onnx_path=onnx_path, model_tag=cache_model_tag
+            )
+            engine_summary["cache_paths"][ecaf_ver_key] = cache_path
+            cache, _ = ensure_strict_embeddings(needed_keys, cache_path, get_engine)
+            integrity = verify_cache_integrity(
+                needed_keys,
+                cache,
+                get_engine,
+                verify_sample=verify_sample,
+                seed=seed,
+            )
+            ver_summary, oof_corr = evaluate_verification_pairs(raw_pairs, cache)
+            ver_summary["protocol"] = proto_meta
+            engine_summary["verification"][ecaf_ver_key] = ver_summary
+            engine_summary["cache_integrity"][ecaf_ver_key] = integrity
+            artifacts["verification_oof"][ecaf_ver_key] = oof_corr
     finally:
         if engine_holder["engine"] is not None:
             engine_summary["actual_gpu"] = bool(getattr(engine_holder["engine"], "use_gpu", False))
@@ -1892,6 +2544,13 @@ def print_strict_summary(
                             f"{cl['probes']:>6} | {dup_str:>7} | {cl['rank1']:>7.2f}% | "
                             f"{cl['top10']:>7.2f}% | {cl['strong']:>7.2f}% | {cl['possible_plus']:>6.2f}%"
                         )
+                        if ds_key == "fgnet_loo" and "with_near_duplicates" in m_val:
+                            wnd = m_val["with_near_duplicates"]
+                            print(
+                                f"      -> fgnet_loo full paper (all {wnd['probes']} probes): "
+                                f"Rank-1={wnd['rank1']:.2f}%, Top-10={wnd['top10']:.2f}% "
+                                f"(img Top-10={wnd.get('top10_image', wnd['top10']):.2f}%)"
+                            )
 
     if comparisons:
         print("\n  [Paired Exact McNemar Comparisons]")
@@ -1945,6 +2604,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Comma-separated suites (default: agedb30_official,calfw,fgnet,caf,ecaf)",
     )
     parser.add_argument(
+        "--include-paper-protocols",
+        action="store_true",
+        help="Also run paper protocols: fgnet_loo (82 IDs / 1,002 imgs), ecaf_adult2child, and ecaf_child2child",
+    )
+    parser.add_argument(
         "--onnx",
         type=str,
         default=None,
@@ -1989,6 +2653,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         engines = _parse_csv_arg(args.engines, ALLOWED_ENGINES, "engines")
         suites = _parse_csv_arg(args.suites, ALLOWED_SUITES, "suites")
+        if args.include_paper_protocols:
+            for ps in PAPER_SUITES:
+                if ps not in suites:
+                    suites.append(ps)
         onnx_path = resolve_custom_onnx(args.onnx)
         if onnx_path:
             for eng in engines:
@@ -2006,8 +2674,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         agedb_bundle_data = None
         calfw_bundle_data = None
         fgnet_bundle_data = None
+        fgnet_loo_bundle_data = None
         caf_bundle_data = None
         ecaf_bundle_data = None
+        ecaf_adult2child_bundle_data = None
+        ecaf_child2child_bundle_data = None
         sha256_cache: Dict[str, str] = {}
 
         if "agedb30_official" in suites:
@@ -2042,6 +2713,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ),
             }
 
+        if "fgnet_loo" in suites:
+            fgnet_loo_bundle_data = load_fgnet_loo(root=DEFAULT_FGNET_ROOT, expected_ids=82, expected_images=1002)
+            loo_items, _ = fgnet_loo_bundle_data
+            protocol_hashes["fgnet_loo"] = {
+                "manifest_sha256": compute_manifest_sha256(
+                    f"LOO|{it['subject_id']}|{it['age']}|{os.path.basename(it['path'])}" for it in loo_items
+                ),
+            }
+
         if "caf" in suites or "ecaf" in suites:
             cacd_ids, cacd_meta = load_cacd_finetune_identities()
             cohort_ids = load_lag_cohort_identities()
@@ -2049,6 +2729,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cacd_zip_sha = sha256_file_if_exists(cacd_meta["zip_path"])
         else:
             cacd_ids, cacd_meta, cohort_ids, known_ids, cacd_zip_sha = None, None, None, None, None
+            if "ecaf_adult2child" in suites or "ecaf_child2child" in suites:
+                cohort_ids = load_lag_cohort_identities()
 
         if "caf" in suites:
             if all(should_skip_caf(onnx_path, engine_name=e) for e in engines):
@@ -2095,6 +2777,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ),
             }
 
+        if "ecaf_adult2child" in suites:
+            a2c_txt = os.path.join(DEFAULT_ECAF_PAIRS_DIR, "adult2child.txt")
+            ecaf_adult2child_bundle_data = load_ecaf_verification_pairs(
+                pairs_path=a2c_txt,
+                img_dir=DEFAULT_ECAF_IMG_DIR,
+                protocol_name="ecaf_adult2child",
+                expected_total=6000,
+                expected_per_fold=600,
+                cohort_ids=cohort_ids,
+            )
+            a2c_pairs, _ = ecaf_adult2child_bundle_data
+            protocol_hashes["ecaf_adult2child"] = {
+                "pairs_txt_sha256": sha256_file_if_exists(a2c_txt),
+                "pairs_manifest_sha256": compute_manifest_sha256(
+                    f"{f}|{lbl}|{os.path.basename(ka)}|{os.path.basename(kb)}" for ka, kb, lbl, f in a2c_pairs
+                ),
+            }
+
+        if "ecaf_child2child" in suites:
+            c2c_txt = os.path.join(DEFAULT_ECAF_PAIRS_DIR, "child2child.txt")
+            ecaf_child2child_bundle_data = load_ecaf_verification_pairs(
+                pairs_path=c2c_txt,
+                img_dir=DEFAULT_ECAF_IMG_DIR,
+                protocol_name="ecaf_child2child",
+                expected_total=2000,
+                expected_per_fold=200,
+                cohort_ids=cohort_ids,
+            )
+            c2c_pairs, _ = ecaf_child2child_bundle_data
+            protocol_hashes["ecaf_child2child"] = {
+                "pairs_txt_sha256": sha256_file_if_exists(c2c_txt),
+                "pairs_manifest_sha256": compute_manifest_sha256(
+                    f"{f}|{lbl}|{os.path.basename(ka)}|{os.path.basename(kb)}" for ka, kb, lbl, f in c2c_pairs
+                ),
+            }
+
         summaries: Dict[str, Any] = {}
         artifacts_by_engine: Dict[str, Any] = {}
         providers_by_engine: Dict[str, Any] = {}
@@ -2115,6 +2833,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 calfw_bundle_data=calfw_bundle_data,
                 fgnet_bundle_data=fgnet_bundle_data,
                 sha256_cache=sha256_cache,
+                fgnet_loo_bundle_data=fgnet_loo_bundle_data,
+                ecaf_adult2child_bundle_data=ecaf_adult2child_bundle_data,
+                ecaf_child2child_bundle_data=ecaf_child2child_bundle_data,
             )
             summaries[eng] = eng_summary
             artifacts_by_engine[eng] = eng_artifacts

@@ -755,6 +755,8 @@ class CrossAgeV3Stack:
         lse_alpha: float = 0.30,
         w_a: float = 0.55,
         w_b: float = 0.45,
+        probe_adult_tau: float = 1.0,
+        probe_adult_power: float = 1.0,
     ):
         self.tf_a = tf_a
         self.tf_b = tf_b
@@ -787,6 +789,17 @@ class CrossAgeV3Stack:
         self.lse_alpha = float(lse_alpha)
         self.w_a = float(w_a)
         self.w_b = float(w_b)
+        self.probe_adult_tau = max(1e-6, float(probe_adult_tau))
+        self.probe_adult_power = max(0.0, float(probe_adult_power))
+
+    def compute_px(self, p_cq, p_child_gal):
+        """Adult-probe-gated cross-age routing weight suppressing child-to-child leakage."""
+        p_adult_q = np.clip(
+            (self.probe_adult_tau - np.asarray(p_cq, dtype=np.float64)) / max(self.probe_adult_tau, 1e-6),
+            0.0,
+            1.0,
+        ) ** self.probe_adult_power
+        return p_adult_q * np.asarray(p_child_gal, dtype=np.float64)
 
 
 # ---------------------------------------------------------------------------
@@ -1831,6 +1844,8 @@ class CalibrationBundle:
                         v3.lse_alpha,
                         v3.w_a,
                         v3.w_b,
+                        v3.probe_adult_tau,
+                        v3.probe_adult_power,
                     ],
                     dtype=np.float64,
                 ),
@@ -1892,6 +1907,8 @@ class CalibrationBundle:
                 "lse_alpha": v3.lse_alpha,
                 "bosaris_weights": [float(x) for x in v3.bosaris.weights],
                 "bosaris_bias": v3.bosaris.bias,
+                "probe_adult_tau": v3.probe_adult_tau,
+                "probe_adult_power": v3.probe_adult_power,
             }
         meta_path = self._meta_path(npz_path)
         with open(meta_path, "w", encoding="utf-8") as f:
@@ -2026,6 +2043,8 @@ class CalibrationBundle:
                     lse_alpha=float(sc[5]),
                     w_a=float(sc[6]) if len(sc) > 6 else 0.55,
                     w_b=float(sc[7]) if len(sc) > 7 else 0.45,
+                    probe_adult_tau=float(sc[8]) if len(sc) > 8 else 1.0,
+                    probe_adult_power=float(sc[9]) if len(sc) > 9 else 1.0,
                 )
 
         meta = {}

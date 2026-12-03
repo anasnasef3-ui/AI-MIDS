@@ -85,6 +85,9 @@ DEFAULT_LAG_CHILD = os.path.join(DEFAULT_SCRATCH_BASE, "wave3b", "child_ft_embs_
 DEFAULT_META_CHILD = os.path.join(DEFAULT_SCRATCH_BASE, "wave3b", "child_ft_embs_meta.npz")
 DEFAULT_SIDECAR_DIR = os.path.join(DEFAULT_SCRATCH_BASE, "wave2_sidecars")
 DEFAULT_EXTRA_CROSSAGE = os.path.join(DEFAULT_SCRATCH_BASE, "exp_u15_gpu_aimids_crossage.npz")
+DEFAULT_UTK_CACHE = os.path.join(ARC_DIR, "scale_cache_utkface_aimids_crossage_child_ft_tta.npz")
+DEFAULT_UTK_ROOT = r"D:\GRAD\Assets\UTKFace"
+DEFAULT_TINY_CACHE = os.path.join(ARC_DIR, "scale_cache_tinyface_aimids_crossage_child_ft_tta.npz")
 
 
 def _norm_key(p: str) -> str:
@@ -266,6 +269,8 @@ def build_v3_bundle(
     meta_child_path: str = DEFAULT_META_CHILD,
     sidecar_dir: str = DEFAULT_SIDECAR_DIR,
     extra_crossage_path: str = DEFAULT_EXTRA_CROSSAGE,
+    utk_cache_path: str = DEFAULT_UTK_CACHE,
+    utk_root: str = DEFAULT_UTK_ROOT,
 ) -> CalibrationBundle:
     t0 = time.perf_counter()
     print(">> Building Wave 3B v3 CalibrationBundle for aimids_crossage...", flush=True)
@@ -292,8 +297,8 @@ def build_v3_bundle(
     adm = ~lag_is_young
     print(f"   LAG external cohort: {len(lag_idents)} faces ({int(np.sum(lag_is_young))} young / {int(np.sum(adm))} adult)", flush=True)
 
-    # 1. Fit ChildDetector, LEACE+rSVD5 transforms, unclamped WeightedASNorm, peri & close branches
-    cdet = ChildDetector.fit(lag_ca, lag_est_age, lag_is_young, l2_reg=0.05)
+    # 1. Fit ChildDetector (l2_reg=0.002 tuned on External Dev), LEACE+rSVD5 transforms, WeightedASNorm, peri & close
+    cdet = ChildDetector.fit(lag_ca, lag_est_age, lag_is_young, l2_reg=0.002)
     tf_a = LeaceSubspaceTransform.fit(lag_ant, lag_is_young, lag_idents, shrink=0.15, resid_svd_k=5)
     tf_b = LeaceSubspaceTransform.fit(lag_child, lag_is_young, lag_idents, shrink=0.15, resid_svd_k=5)
     asnorm_a = WeightedASNormScorer(tf_a.apply(lag_ant[adm]), top_k=40, std_floor=0.02, alpha_e=0.8)
@@ -390,12 +395,25 @@ def build_v3_bundle(
         lse_alpha=0.30,
         w_a=0.55,
         w_b=0.45,
+        probe_adult_tau=0.75,
+        probe_adult_power=1.5,
     )
 
-    # 4. Fit OpenSetCalibrator on 350 disjoint non-mate probes against unified non-overlapping gallery
+    # 4. Fit OpenSetCalibrator on disjoint CALFW + stratified UTK_cal non-mate probes
+    # against unified + LAG + UTK_cal distractor pool (excluding 2,000 UTK test strangers!)
     nm_probes = [(nk, p) for nk, p in plan["calib_nonmate_probes"] if _norm_key(p) in emb_ca]
     nm_set = {nk for nk, _ in nm_probes}
-    nm_nks = [_norm_key(p) for _, p in nm_probes]
+    probe_items: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]] = [
+        (
+            emb_a[_norm_key(p)],
+            emb_b[_norm_key(p)],
+            emb_ca[_norm_key(p)],
+            peri_ca[_norm_key(p)],
+            qual_map.get(_norm_key(p), 1.0),
+            float(est_age_map[_norm_key(p)]),
+        )
+        for _, p in nm_probes
+    ]
 
     gal_by_id = plan["gallery_by_id"]
     rng = np.random.default_rng(123)
@@ -404,43 +422,168 @@ def build_v3_bundle(
 
     kept_sids = []
     cent_a_l, cent_b_l, cent_cl_l, cent_p_l = [], [], [], []
-    fb_a_l, fb_b_l, f_cl_l, f_pid_idx_l = [], [], [], []
+    fb_a_l, fb_b_l, f_cl_l, f_raw_l, f_pid_idx_l = [], [], [], [], []
     c_quals_l, f_quals_l = [], []
     kn_age_min_l, raw_emb_l, est_age_l = [], [], []
+
+    def _enroll_person(sid: str, va_r: np.ndarray, vb_r: np.ndarray, vca_r: np.ndarray, vp_r: np.ndarray, ages_p: Sequence[Optional[int]], quals_p: Sequence[float], eas_p: Sequence[float]) -> None:
+        p_idx = len(kept_sids)
+        kept_sids.append(sid)
+        va = tf_a.apply(va_r.astype(np.float32))
+        vb = tf_b.apply(vb_r.astype(np.float32))
+        vcl = project_subspace(vca_r.astype(np.float32), close_proj_basis)
+        vp = project_subspace(vp_r.astype(np.float32), peri_proj_basis)
+
+        cent_a_l.append(_compute_weighted_centroid(va, ages_p, quals_p))
+        cent_b_l.append(_compute_weighted_centroid(vb, ages_p, quals_p))
+        cent_cl_l.append(_compute_weighted_centroid(vcl, ages_p, quals_p))
+        cent_p_l.append(_compute_weighted_centroid(vp, ages_p, quals_p))
+        fb_a_l.extend(va)
+        fb_b_l.extend(vb)
+        f_cl_l.extend(vcl)
+        f_raw_l.extend(_norm_rows(vca_r))
+        c_quals_l.append(max(quals_p))
+        raw_emb_l.append(_norm_vec(np.mean(vca_r, axis=0)))
+        finite_ea = [float(x) for x in eas_p if x is not None and np.isfinite(float(x))]
+        est_age_l.append(float(np.mean(finite_ea)) if finite_ea else np.nan)
+        kna = [float(a) for a in ages_p if a is not None]
+        kn_age_min_l.append(min(kna) if kna else np.nan)
+        for qv in quals_p:
+            f_pid_idx_l.append(p_idx)
+            f_quals_l.append(qv)
 
     for sid in valid_sids:
         items = [(a, p, _norm_key(p)) for a, p in gal_by_id[sid] if _norm_key(p) in emb_ca]
         if not items:
             continue
-        p_idx = len(kept_sids)
-        kept_sids.append(sid)
         nks = [nk for _, _, nk in items]
         ages = [a for a, _, _ in items]
         quals = [qual_map.get(nk, 1.0) for nk in nks]
+        _enroll_person(
+            sid,
+            np.stack([emb_a[nk] for nk in nks]),
+            np.stack([emb_b[nk] for nk in nks]),
+            np.stack([emb_ca[nk] for nk in nks]),
+            np.stack([peri_ca[nk] for nk in nks]),
+            ages,
+            quals,
+            [est_age_map[nk] for nk in nks],
+        )
 
-        va = tf_a.apply(np.stack([emb_a[nk] for nk in nks]).astype(np.float32))
-        vb = tf_b.apply(np.stack([emb_b[nk] for nk in nks]).astype(np.float32))
-        vc_raw = np.stack([emb_ca[nk] for nk in nks]).astype(np.float32)
-        vcl = project_subspace(vc_raw, close_proj_basis)
-        vp = project_subspace(np.stack([peri_ca[nk] for nk in nks]).astype(np.float32), peri_proj_basis)
+    n_base_gal = len(kept_sids)
 
-        cent_a_l.append(_compute_weighted_centroid(va, ages, quals))
-        cent_b_l.append(_compute_weighted_centroid(vb, ages, quals))
-        cent_cl_l.append(_compute_weighted_centroid(vcl, ages, quals))
-        cent_p_l.append(_compute_weighted_centroid(vp, ages, quals))
-        fb_a_l.extend(va)
-        fb_b_l.extend(vb)
-        f_cl_l.extend(vcl)
-        c_quals_l.append(max(quals))
-        raw_emb_l.append(_norm_vec(np.mean(vc_raw, axis=0)))
-        est_age_l.append(float(np.mean([est_age_map[nk] for nk in nks])))
-        kna = [float(a) for a in ages if a is not None]
-        kn_age_min_l.append(min(kna) if kna else np.nan)
-        for qv in quals:
-            f_pid_idx_l.append(p_idx)
-            f_quals_l.append(qv)
+    # Append disjoint calibration distractor pool: LAG + calibration UTKFace distractors (excluding 2,000 test strangers)
+    extra_pool = []
+    lag_by_ident: Dict[str, List[int]] = defaultdict(list)
+    for idx_l, ident_l in enumerate(lag_idents):
+        lag_by_ident[ident_l].append(idx_l)
+    for ident_l in sorted(lag_by_ident):
+        idxs = lag_by_ident[ident_l]
+        ages_l = [10 if bool(lag_is_young[i]) else 35 for i in idxs]
+        extra_pool.append((
+            f"lag_cal_{ident_l}",
+            lag_ant[idxs],
+            lag_child[idxs],
+            lag_ca[idxs],
+            lag_peri[idxs],
+            ages_l,
+            [1.0] * len(idxs),
+            [float(lag_est_age[i]) for i in idxs],
+        ))
+
+    utk_dist_added = 0
+    utk_cal_probe_cnt = 0
+    if utk_cache_path and os.path.isfile(utk_cache_path) and os.path.isdir(utk_root):
+        from scale_eval import UTK_STRANGER_BINS, build_utkface_stranger_and_distractor_splits, load_crossage_scale_cache, scan_utkface
+
+        utk_records, _ = scan_utkface(utk_root)
+        utk_cache = load_crossage_scale_cache(utk_cache_path)
+        utk_splits = build_utkface_stranger_and_distractor_splits(
+            utk_records, has_face_mask=utk_cache["has_face"], per_bin=500, seed=42
+        )
+        utk_embs = utk_cache["embeddings"]
+        utk_peris = utk_cache["peri_vecs"]
+        utk_eas = utk_cache["est_ages"]
+        utk_quals = utk_cache["qualities"]
+
+        # Hold out 350 stratified UTK_cal calibration probes (88 per bin) ONLY from utk_splits["distractors"]
+        # so OpenSetCalibrator covers both adult and 0-12y non-mated distributions up to N=25,000 (0 test leakage!)
+        utk_cal_probe_set = set()
+        for _, lo, hi in UTK_STRANGER_BINS:
+            bin_cands = [i for i in utk_splits["distractors"] if lo <= int(utk_records[i]["age"]) <= hi]
+            rng.shuffle(bin_cands)
+            for u_i in bin_cands[:88]:
+                if len(utk_cal_probe_set) < 350:
+                    utk_cal_probe_set.add(int(u_i))
+                    e_full = _norm_vec(utk_embs[u_i])
+                    ea_u = float(utk_eas[u_i]) if np.isfinite(utk_eas[u_i]) else np.nan
+                    pv_u = _norm_vec(utk_peris[u_i])
+                    probe_items.append((
+                        _norm_vec(e_full[:512]),
+                        _norm_vec(e_full[512:]),
+                        e_full,
+                        pv_u,
+                        _clamp_q(utk_quals[u_i]),
+                        ea_u,
+                    ))
+                    utk_cal_probe_cnt += 1
+
+        for u_idx in utk_splits["distractors"]:
+            if int(u_idx) in utk_cal_probe_set:
+                continue
+            e_full = _norm_vec(utk_embs[u_idx])
+            ea_u = float(utk_eas[u_idx]) if np.isfinite(utk_eas[u_idx]) else np.nan
+            pv_u = _norm_vec(utk_peris[u_idx])
+            extra_pool.append((
+                f"utk_cal_{u_idx}",
+                _norm_vec(e_full[:512])[None, :],
+                _norm_vec(e_full[512:])[None, :],
+                e_full[None, :],
+                pv_u[None, :],
+                [int(utk_records[u_idx]["age"])],
+                [_clamp_q(utk_quals[u_idx])],
+                [ea_u],
+            ))
+            utk_dist_added += 1
+
+    # Top up back >= 25,000 using disjoint TinyFace Gallery_Distractor if available
+    if n_base_gal + len(extra_pool) < 25000 and os.path.isfile(DEFAULT_TINY_CACHE):
+        need_tu = 25050 - (n_base_gal + len(extra_pool))
+        with np.load(DEFAULT_TINY_CACHE, allow_pickle=False) as td:
+            t_splits = td["splits"]
+            t_hf = td["has_face"].astype(bool)
+            t_embs = td["embeddings"]
+            t_peris = td["peri_vecs"]
+            t_eas = td["est_ages"]
+            t_quals = td["qualities"]
+            d_idxs = np.flatnonzero((t_splits == "Gallery_Distractor") & t_hf)
+            for ti in d_idxs[:need_tu]:
+                e_full = _norm_vec(t_embs[ti])
+                ea_t = float(t_eas[ti]) if np.isfinite(t_eas[ti]) else np.nan
+                pv_t = _norm_vec(t_peris[ti])
+                extra_pool.append((
+                    f"tiny_cal_{int(ti)}",
+                    _norm_vec(e_full[:512])[None, :],
+                    _norm_vec(e_full[512:])[None, :],
+                    e_full[None, :],
+                    pv_t[None, :],
+                    [None],
+                    [_clamp_q(t_quals[ti])],
+                    [ea_t],
+                ))
+
+    rng.shuffle(extra_pool)
+    for rec in extra_pool:
+        _enroll_person(*rec)
 
     n_gal = len(kept_sids)
+    n_probes = len(probe_items)
+    print(
+        f"   OpenSet calibration: probes={n_probes} (CALFW={len(nm_probes)} + UTK_cal={utk_cal_probe_cnt}) | "
+        f"gallery={n_gal} (base={n_base_gal} + LAG={len(lag_by_ident)} + UTK={utk_dist_added})",
+        flush=True,
+    )
+
     cent_a = np.stack(cent_a_l).astype(np.float32)
     cent_b = np.stack(cent_b_l).astype(np.float32)
     cent_cl = np.stack(cent_cl_l).astype(np.float32)
@@ -448,6 +591,7 @@ def build_v3_bundle(
     fb_a = np.stack(fb_a_l).astype(np.float32)
     fb_b = np.stack(fb_b_l).astype(np.float32)
     f_cl = np.stack(f_cl_l).astype(np.float32)
+    f_raw = np.stack(f_raw_l).astype(np.float32)
     f_pid_idx = np.array(f_pid_idx_l, dtype=np.int64)
     c_quals = np.array(c_quals_l, dtype=np.float64)
     f_quals = np.array(f_quals_l, dtype=np.float64)
@@ -464,14 +608,15 @@ def build_v3_bundle(
     fcl_mu, fcl_sig = asnorm_close.enroll_stats(f_cl)
     peri_mu, peri_sig = peri_asnorm.enroll_stats(cent_p)
 
-    S_nm = np.empty((len(nm_nks), n_gal), dtype=np.float64)
-    for qi, nk in enumerate(nm_nks):
-        qa_t = tf_a.apply(emb_a[nk])
-        qb_t = tf_b.apply(emb_b[nk])
-        qcl_t = project_subspace(emb_ca[nk], close_proj_basis)
-        qp_t = project_subspace(peri_ca[nk], peri_proj_basis)
-        q_p = qual_map.get(nk, 1.0)
-        p_cq = float(cdet.predict_prob(emb_ca[nk], est_age_map[nk]))
+    # Score non-mate probes and mask any near-duplicate raw_cos >= 0.55 pair
+    S_nm = np.empty((n_probes, n_gal), dtype=np.float32)
+    masked_dup_pairs = 0
+    for qi, (qa_raw, qb_raw, qca_raw, qp_raw, q_p, q_ea) in enumerate(probe_items):
+        qa_t = tf_a.apply(qa_raw)
+        qb_t = tf_b.apply(qb_raw)
+        qcl_t = project_subspace(qca_raw, close_proj_basis)
+        qp_t = project_subspace(qp_raw, peri_proj_basis)
+        p_cq = float(cdet.predict_prob(qca_raw, q_ea))
 
         qmc = np.minimum(q_p, c_quals)
         qmf_v = np.minimum(q_p, f_quals)
@@ -503,29 +648,42 @@ def build_v3_bundle(
             f_pid_idx, n_gal, beta=1.0, alpha=0.30,
         )
 
-        px = (1.0 - p_cq) * p_child_gal
+        px = v3_stack.compute_px(p_cq, p_child_gal)
         row = (1.0 - px) * sc + px * sx
-        row = row + 0.50 * np.maximum(0.0, row - s0_nonmate) * px
+        row = row + v3_stack.gap_gamma * np.maximum(0.0, row - s0_nonmate) * px
 
         kk = min(50, n_gal)
         cols = np.argpartition(row, -kk)[-kk:]
         psp = peri_asnorm.probe_stats(qp_t)
         raw_p = (cent_p[cols] @ qp_t).astype(np.float64)
         zp_sub = peri_asnorm.score_batch(qp_t, cand_mu=peri_mu[cols], cand_sigma=peri_sig[cols], raw_sims=raw_p, probe_stats=psp)
-        delta = 0.10 * px[cols] * (zp_sub - float(np.median(zp_sub)))
+        delta = v3_stack.w_peri * px[cols] * (zp_sub - float(np.median(zp_sub)))
         mask_out = np.ones(n_gal, dtype=bool)
         mask_out[cols] = False
         floor_top = float(np.max(row[mask_out])) + 1e-4 if np.any(mask_out) else -1e9
         row[cols] = np.maximum(row[cols] + delta, floor_top)
-        S_nm[qi] = row
 
-    cand_ns = sorted({n for n in [1, 50, 80, 150, 300, 600, 1000, 2000] if 1 <= n <= n_gal} | {n_gal})
+        # Mask out near-duplicate pairs (raw_cos >= 0.55) so GPD tail calibration reflects clean non-mates
+        raw_face_cos = (f_raw @ qca_raw).astype(np.float32)
+        dup_pids = np.unique(f_pid_idx[raw_face_cos >= 0.55])
+        if dup_pids.size > 0:
+            row[dup_pids] = -1e9
+            masked_dup_pairs += int(dup_pids.size)
+
+        S_nm[qi] = row.astype(np.float32)
+
+    print(f"   Masked {masked_dup_pairs} near-duplicate (raw_cos >= 0.55) probe-gallery pairs from GPD tail.", flush=True)
+
+    cand_ns = sorted({n for n in [1, 50, 80, 150, 300, 600, 1000, 2814, 5000, 10000, 25000] if 1 <= n <= n_gal} | {n_gal})
     max_by_n = [np.max(S_nm[:, : min(n, n_gal)], axis=1).astype(np.float32) for n in cand_ns]
-    base_samp = [
-        S_nm[p_i, rng.choice(n_gal, size=min(300, n_gal), replace=False)].astype(np.float32)
-        for p_i in range(min(200, len(nm_nks)))
-    ]
-    openset = OpenSetCalibrator.fit(cand_ns, max_by_n, np.concatenate(base_samp), tail_quantile=0.95)
+    base_samp_parts = []
+    for p_i in range(min(300, n_probes)):
+        picks = rng.choice(n_gal, size=min(300, n_gal), replace=False)
+        vals = S_nm[p_i, picks]
+        vals = vals[vals > -1e6]
+        if vals.size > 0:
+            base_samp_parts.append(vals.astype(np.float32))
+    openset = OpenSetCalibrator.fit(cand_ns, max_by_n, np.concatenate(base_samp_parts), tail_quantile=0.95)
     cove = CoveCalibrator.fit(lag_ca, lag_idents)
 
     bundle = CalibrationBundle(
@@ -542,9 +700,12 @@ def build_v3_bundle(
         metadata={
             "backbone_a": "antelopev2/glintr100",
             "backbone_b": "aimids_adaface_ir101_child_ft.onnx",
-            "stack": "W3B_3_ant_plus_child_ft_W2_fast",
-            "calib_nonmate_probes": len(nm_nks),
+            "stack": "W3B_3_ant_plus_child_ft_Phase3_25K",
+            "calib_nonmate_probes": n_probes,
+            "calib_calfw_probes": len(nm_probes),
+            "calib_utk_probes": utk_cal_probe_cnt,
             "calib_gallery_size": n_gal,
+            "masked_dup_pairs_ge_055": masked_dup_pairs,
         },
     )
 
@@ -567,6 +728,8 @@ def main() -> int:
     parser.add_argument("--meta-child", default=DEFAULT_META_CHILD)
     parser.add_argument("--sidecar-dir", default=DEFAULT_SIDECAR_DIR)
     parser.add_argument("--extra-crossage", default=DEFAULT_EXTRA_CROSSAGE)
+    parser.add_argument("--utk-cache", default=DEFAULT_UTK_CACHE)
+    parser.add_argument("--utk-root", default=DEFAULT_UTK_ROOT)
     args = parser.parse_args()
 
     build_v3_bundle(
@@ -576,6 +739,8 @@ def main() -> int:
         meta_child_path=args.meta_child,
         sidecar_dir=args.sidecar_dir,
         extra_crossage_path=args.extra_crossage,
+        utk_cache_path=args.utk_cache,
+        utk_root=args.utk_root,
     )
     return 0
 

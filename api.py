@@ -458,6 +458,7 @@ async def add_person_photo(
             quality=face_quality,
             est_age=q["face"].get("est_age"),
             peri_vec=q["face"].get("peri_vec"),
+            est_gender=q["face"].get("est_gender"),
         )
     except ValueError as e:
         try:
@@ -488,22 +489,62 @@ def get_preview_image(filename: str):
 
 
 # --------------------------------------------------------------------------- Missing Persons Search
+def _normalize_search_filters(
+    gender: Optional[str],
+    min_age: Optional[int],
+    max_age: Optional[int],
+) -> tuple[Optional[str], Optional[int], Optional[int]]:
+    """Validates and normalizes optional investigative search filters."""
+    gender_norm: Optional[str] = None
+    if gender is not None:
+        g_clean = gender.strip().lower()
+        if g_clean not in ("", "any"):
+            if g_clean not in ("male", "female"):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="gender must be 'male', 'female', or 'any'.",
+                )
+            gender_norm = g_clean
+
+    if min_age is not None and not (0 <= min_age <= 120):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="min_age must be between 0 and 120.",
+        )
+    if max_age is not None and not (0 <= max_age <= 120):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="max_age must be between 0 and 120.",
+        )
+    if min_age is not None and max_age is not None and min_age > max_age:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="min_age cannot be greater than max_age.",
+        )
+    return gender_norm, min_age, max_age
+
+
 @app.post("/api/search")
 async def search_persons(
     file: UploadFile = File(...),
     k: int = Form(10),
-    min_sim: float = Form(-1.0)
+    min_sim: float = Form(-1.0),
+    gender: Optional[str] = Form(None),
+    min_age: Optional[int] = Form(None),
+    max_age: Optional[int] = Form(None),
 ):
     """
     Searches the missing-persons database using an uploaded image.
     Supports single or group photos by detecting and querying every face.
     Always returns the top k (default 10, range 1..50) matches regardless of score when min_sim=-1.0.
+    Optional investigative filters: gender ('male'/'female'/'any'), min_age (0..120), max_age (0..120).
     """
     if not (1 <= k <= 50):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="k must be between 1 and 50."
         )
+    gender_norm, min_age_val, max_age_val = _normalize_search_filters(gender, min_age, max_age)
 
     img = await _read_upload(file)
     faces = await run_in_threadpool(engine.embed_all, img)
@@ -529,6 +570,10 @@ async def search_persons(
                 None,
                 f.get("est_age"),
                 f.get("peri_vec"),
+                probe_est_gender=f.get("est_gender"),
+                gender=gender_norm,
+                min_age=min_age_val,
+                max_age=max_age_val,
             )
         except ValueError as e:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))

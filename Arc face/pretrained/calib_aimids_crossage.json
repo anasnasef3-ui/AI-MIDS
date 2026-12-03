@@ -25,25 +25,31 @@
     300,
     600,
     1000,
-    2000,
-    2806
+    2814,
+    5000,
+    10000,
+    25000,
+    25050
   ],
-  "openset_m_calib": 350,
+  "openset_m_calib": 700,
   "openset_gpd": {
-    "u": -1.6522398412227635,
+    "u": -1.6695083618164055,
     "p_u": 0.05,
-    "xi": -0.007350532053313616,
-    "sigma_u": 0.31947829345202405,
-    "n_eff_c": 0.7144008796261309,
+    "xi": -0.06589190935925285,
+    "sigma_u": 0.31097536953357935,
+    "n_eff_c": 0.25,
     "n_eff_gamma": 1.05
   },
   "cove_n_identities": 604,
   "cove_n_pairs": 182106,
   "backbone_a": "antelopev2/glintr100",
   "backbone_b": "aimids_adaface_ir101_child_ft.onnx",
-  "stack": "W3B_3_ant_plus_child_ft_W2_fast",
-  "calib_nonmate_probes": 350,
-  "calib_gallery_size": 2806,
+  "stack": "W3B_3_ant_plus_child_ft_Phase3_25K",
+  "calib_nonmate_probes": 700,
+  "calib_calfw_probes": 350,
+  "calib_utk_probes": 350,
+  "calib_gallery_size": 25050,
+  "masked_dup_pairs_ge_055": 547,
   "crossage_v3": {
     "dim_a": 512,
     "dim_b": 512,
@@ -55,20 +61,22 @@
     "asnorm_a_alpha_e": 0.8,
     "asnorm_b_cohort": 600,
     "asnorm_b_top_k": 40,
-    "s0_nonmate": -1.1930166567240226,
+    "s0_nonmate": -1.1930165895790428,
     "gap_gamma": 0.5,
     "w_peri": 0.1,
     "peri_top_k": 50,
     "lse_beta": 1.0,
     "lse_alpha": 0.3,
     "bosaris_weights": [
-      0.06748027856391267,
-      0.05414854812601155,
-      2.980918389994158,
-      2.4885661520851072,
-      0.7485627727736797,
-      0.06503802015892225
+      0.06748028055193979,
+      0.05414854715784941,
+      2.980918363174836,
+      2.488566120056931,
+      0.7485627163643983,
+      0.06503802082041715
     ],
-    "bosaris_bias": -2.761531745798543
+    "bosaris_bias": -2.7615316880491814,
+    "probe_adult_tau": 0.75,
+    "probe_adult_power": 1.5
   }
 }

@@ -1,0 +1,9 @@
+eval_mode,method,n_probes,gallery_ids,r1,r5,r10,r20,r50
+with_tiny_crop_fallback,aimids_crossage_v3,3728,155997,68.88,71.59,72.51,73.42,74.62
+with_tiny_crop_fallback,raw_cosine_crossage,3728,155997,69.37,72.32,73.2,74.03,75.11
+with_tiny_crop_fallback,raw_cosine_antelopev2,3728,155997,67.36,70.41,71.43,72.53,73.61
+with_tiny_crop_fallback,raw_cosine_child_ft,3728,155997,68.99,71.3,72.05,72.77,73.98
+strict_scrfd_detected,aimids_crossage_v3,3728,53997,67.49,69.74,70.39,71.14,72.05
+strict_scrfd_detected,raw_cosine_crossage,3728,53997,67.89,69.93,70.79,71.43,72.29
+strict_scrfd_detected,raw_cosine_antelopev2,3728,53997,66.41,69.0,69.77,70.63,71.46
+strict_scrfd_detected,raw_cosine_child_ft,3728,53997,67.51,69.32,69.77,70.54,71.67

@@ -11,17 +11,17 @@
 ## Architecture Overview
 
 * **Face Embedding Engines (`Arc face/`)**:
-  * **`aimids_crossage` (Default, `face_engine_custom.py`, 1024-d)**: Runs one shared SCRFD-10G detector pass, extracts Flip-TTA embeddings from `antelopev2` (512-d, `0.55` weight) and pediatric cross-age fine-tuned AdaFace IR-101 (`aimids_adaface_ir101_child_ft.onnx` default, falling back to `aimids_adaface_ir101_ft.onnx`, 512-d, `0.45` weight), concatenates and L2-normalizes to 1024-d, scores per-face quality in `[0.25, 1.0]`, and optionally extracts apparent age (`est_age` via `genderage.onnx`) and masked upper-face embedding (`peri_vec`). Automatically falls back to `antelopev2` → `buffalo_l` if custom ONNX weights are missing.
+  * **`aimids_crossage` (Default, `face_engine_custom.py`, 1024-d)**: Runs one shared SCRFD-10G detector pass, extracts Flip-TTA embeddings from `antelopev2` (512-d, `0.55` weight) and pediatric cross-age fine-tuned AdaFace IR-101 (`aimids_adaface_ir101_child_ft.onnx` default, falling back to `aimids_adaface_ir101_ft.onnx`, 512-d, `0.45` weight), concatenates and L2-normalizes to 1024-d, scores per-face quality in `[0.25, 1.0]`, and optionally extracts apparent age + male probability (`est_age`, `est_gender` via single `genderage.onnx` pass) and masked upper-face embedding (`peri_vec`). Automatically falls back to `antelopev2` → `buffalo_l` if custom ONNX weights are missing.
   * **`antelopev2` (`face_engine_antelopev2.py`, 512-d)**: InsightFace Glint360K ResNet-100 with optional Flip-TTA (`AIMIDS_TTA=1`).
   * **`aimids_ft` (`face_engine_adaface_ft.py`, 512-d)**: Drop-in custom ONNX backbone configured via `AIMIDS_ONNX_PATH` (defaults to `aimids_adaface_ir101_child_ft.onnx` → `aimids_adaface_ir101_ft.onnx`; also supports `aimids_scratch_ir50_crossage.onnx`).
   * **`buffalo_l` (`face_engine.py`, 512-d)**: Lightweight fallback ArcFace ResNet-50 engine.
 * **Vector Storage & Search (`Arc face/store.py` + `calibration.py`)**:
   * **SQLite + Per-Model FAISS (`IndexIDMap(IndexFlatIP)`)**: Every embedding is tagged with `faces.model`, isolating `512`-d and `1024`-d indexes strictly per engine. Multiple photos per person are combined into a quality- and inverse-age-density-weighted centroid.
-  * **No Score Cutoff**: Always returns a ranked Top-10 shortlist (`min_sim=-1.0`) labeled with confidence tiers (`STRONG`, `possible`, `weak`) so severe 15–25+ year child-to-adult matches are never silently hidden.
+  * **No Score Cutoff & Optional Investigative Filters**: Always returns a ranked Top-$k$ shortlist (`k=1..50`, default `10`, `/demo` offers `Top 5/10/20/50`, `min_sim=-1.0`) labeled with confidence tiers (`STRONG`, `possible`, `weak`) so severe 15–25+ year child-to-adult matches are never silently hidden, with optional `gender` (`male`/`female`), `min_age`, and `max_age` filters (`OpenSetCalibrator` scales automatically to filtered `n_eff_gal`).
   * **Calibration v3 (`SCHEMA_VERSION_V3 = 3`, Default for `aimids_crossage`) & v2 (`SCHEMA_VERSION = 2`, Default for `antelopev2` & `fromscratchv2`)**: Automatically activates when `Arc face/pretrained/calib_<model>.npz` exists:
-    1. **Cross-Age v3 Child-Gated Stack (`aimids_crossage`)**: Stores optional `est_age` + `peri_vec` in SQLite, runs per-branch `LEACE + rSVD5` age erasure (`LeaceSubspaceTransform`) + unclamped `WeightedASNormScorer` (`LAG_ADULT 600`, `top_k=40`) + 2-branch `MultiBranchBosarisQMag` + `1/M` Mean-LSE pooling, soft-blends `S_close` and `S_xage` via `ChildDetector` (`known_age < 15` override), and re-ranks the Top-50 child-to-adult candidates with `peri_vec` (`w_peri=0.10`), while keeping raw SQLite embeddings and 1:1 `/api/verify-id` untouched.
+    1. **Cross-Age v3 Child-Gated Stack (`aimids_crossage`)**: Stores optional `est_age`, `est_gender`, and `peri_vec` in SQLite, runs per-branch `LEACE + rSVD5` age erasure (`LeaceSubspaceTransform`) + unclamped `WeightedASNormScorer` (`LAG_ADULT 600`, `top_k=40`) + 2-branch `MultiBranchBosarisQMag` + `1/M` Mean-LSE pooling, soft-blends `S_close` and `S_xage` via `ChildDetector(l2_reg=0.002)` + `compute_px(probe_adult_tau=0.75, probe_adult_power=1.5)` (`known_age < 15` override), uses zero-copy coarse-to-fine FAISS shortlisting (`n_active > 3000`) for sub-15 ms latency at 25K, and re-ranks Top-50 candidates with `peri_vec` (`w_peri=0.10`), while keeping raw SQLite embeddings and 1:1 `/api/verify-id` untouched.
     2. **Cross-Age Subspace Projection + Quality-Aware LLR (`v2` path for `antelopev2` / `fromscratchv2`)**: Lazily projects vectors orthogonal to the top-5 young-vs-adult shift directions (`proj_basis`), normalizes against **600 adult faces (`LAG_ADULT`)**, and blends centroid + best single photo via `c_llr + 0.35 * max(0, p_llr - c_llr)`.
-    3. **Gallery-Size Adaptive Open-Set Tiers**: Adapts `STRONG` (~1% stranger FP target) and `possible` (~8% target) thresholds to the current database size `N` using empirical stranger max-score distributions + GPD tail scaling (`p_nonmate`), plus background standout `z_bg` and non-gating `advisory_flags`.
+    3. **Gallery-Size Adaptive Open-Set Tiers**: Adapts `STRONG` (~1% stranger FP target) and `possible` (~8% target) thresholds across `N = 1 .. 25,050` using empirical stranger max-score distributions + GPD tail scaling (`p_nonmate`), plus background standout `z_bg` and non-gating `advisory_flags`.
   * **Automatic Cosine Fallback**: Uncalibrated engines (e.g. `buffalo_l` or a custom ONNX without a matching `calib_*.npz`) cleanly fall back to `max(best_photo_sim, centroid_sim)` with fixed `STRONG` ($\ge 0.36$), `possible` ($\ge 0.26$), and `weak` ($< 0.26$) tiers.
 * **Egyptian ID Reader & Liveness (`OCR_Egyptian_ID-main/`)**:
   * 3-stage YOLO pipeline (`best.pt`, `detect_odjects.pt`, `detect_id_new.pt`) for card detection, field localization, 14-digit OCR/validation, demographic decoding, and 25% padded ID portrait cropping.
@@ -90,7 +90,7 @@ python -m uvicorn api:app --host 127.0.0.1 --port 8000
 | `/api/persons/{id}/photos` | `POST` | Register a photo (quality checked; multi-face photos return `choose_face` + numbered `preview_url`) |
 | `/api/photos/{face_id}` | `GET` | Serve a registered face JPEG |
 | `/api/preview/{filename}` | `GET` | Serve a numbered group-photo preview (`#0`, `#1`, ...) |
-| `/api/search` | `POST` | Search missing persons (single or group photo). Returns ranked Top-$k$ hits with `verdict` (`MATCH_FOUND`, `POSSIBLE_MATCH`, `NO_CONFIDENT_MATCH`), `tier`, `match_source` (`centroid`/`photo`), `similarity`, plus calibrated `calibrated_llr`, `match_prob`, `p_nonmate`, `z_bg`, and `advisory_flags` |
+| `/api/search` | `POST` | Search missing persons (`k=1..50`, optional `gender`, `min_age`, `max_age` filters; single or group photo). Returns ranked Top-$k$ hits with `verdict`, `tier`, `match_source`, `similarity`, plus calibrated `calibrated_llr`, `match_prob`, `p_nonmate`, `z_bg`, and `advisory_flags` |
 | `/api/verify-id` | `POST` | Verify Egyptian ID card image against live selfie with mandatory liveness (`ACCEPT`, `REVIEW`, `REJECT`, `RETRY_CARD`, `RETRY_SELFIE`, `REJECT_SPOOF`) |
 | `/api/verify-id/check-framing` | `POST` | Lightweight SCRFD framing check (`20%–55%` height + centering) for live webcam capture |
 | `/demo` | `GET` | Serves the 3-tab demo web UI (`demo_page.html`) |
@@ -121,18 +121,36 @@ Evaluates **`aimids_crossage`**, **`antelopev2`**, and **`fromscratchv2`** (`IR-
 
 *\*`CAF` was included in `fromscratchv2` Stage 2 training, so **Fair-4** (`FG-NET`, `ECAF`, `AgeDB`, `CALFW`) is the primary fair 3-way metric. Paired exact McNemar: `aimids_crossage` vs `antelopev2` is `+0.40%` on Fair-4 R1 (`p=0.1223`, NS; `+0.75%` Top-10), while both lead `fromscratchv2` by `+14.19%` / `+13.79%` (`p < 1e-208`).*
 
-### 3. Strict Single-Dataset Verification & Child-to-Adult Retrieval (`Arc face/strict_eval.py`)
-Full official protocols (no `--limit`, strict out-of-fold 1:1 thresholds, `CACD` + duplicate + `LAG` cohort exclusion, `0` failed detections):
+### 3. Strict Single-Dataset Verification & Paper Protocols (`Arc face/strict_eval.py --include-paper-protocols`, 2026-12-02)
+Full official protocols comparing promoted **`aimids_crossage` (`antelopev2` + `aimids_adaface_ir101_child_ft.onnx`)** vs **`antelopev2`** (no `--limit`, strict out-of-fold 1:1 thresholds, `CACD` + duplicate + `LAG` cohort exclusion, `0` failed detections, `32/32` live cache parity):
 
-| Benchmark | Metric | `aimids_crossage` | `antelopev2` | McNemar (`p`) |
+| Benchmark | Metric | `aimids_crossage` (`child_ft`) | `antelopev2` | McNemar (`p`) |
 |---|---|---|---|---|
-| **Official AgeDB-30** (`6,000` pairs) | 1:1 Acc / TAR@FAR=1% | 98.22% / 97.23% | **98.33%** / **97.30%** | `-0.12%` (`p=0.065`, NS) |
-| **Official CALFW** (`6,000` pairs) | 1:1 Acc / TAR@FAR=1% | 96.05% / 92.67% | **96.07%** / **92.80%** | `-0.02%` (`p=1.00`, NS) |
-| **FG-NET** (`74` IDs / `463` probes) | Raw R1 / T10 | **96.76%** / **100.00%** | 96.33% / 100.00% | `+0.43%` (`p=0.77`, NS) |
-| **CAF `fully_unseen`** (`239` IDs / `1,047` probes) | Raw R1 / T10 | **88.16%** / **93.79%** | 86.34% / 92.84% | **`+1.81%`** (`p=0.00055`, **SIG**) |
-| **ECAF Official `model_strict`** (`605` IDs / `3,658` probes) | Raw R1 / T10 | **83.90%** / **93.25%** | 80.95% / 91.74% | **`+2.95%`** (`p=1.1e-16`, **SIG**) |
+| **Official AgeDB-30** (`6,000` pairs) | 1:1 Acc | 98.27% | **98.33%** | `-0.07%` (`p=0.424`, NS) |
+| **Official CALFW** (`6,000` pairs) | 1:1 Acc | 96.00% | **96.07%** | `-0.07%` (`p=0.219`, NS) |
+| **FG-NET LOO** (`82` IDs / `1,002` imgs) | Raw 1-NN R1 / T10 | **97.21%** / **99.30%** | 96.51% / **99.30%** | **`+0.70%`** (`p=0.0391`, **SIG**) |
+| **FG-NET strict child** (`74` IDs / `463` probes) | Raw / Cal R1 | **96.76%** / **96.76%** | 96.33% / 95.68% | `+0.43%` raw (`100.0%` raw T10) |
+| **CAF `fully_unseen`** (`225` IDs / `965` probes) | Raw / Cal R1 | **91.40%** / **91.30%** | 87.98% / 87.98% | **`+3.32%`** cal (`p=6.68e-08`, **SIG**) |
+| **ECAF Official `model_strict`** (`605` IDs / `3,658` probes) | Raw / Cal R1 (`Cal T10`) | **86.91%** / **88.76%** (**95.82%**) | 80.95% / 84.42% (93.63%) | **`+4.34%`** cal (`p=1.32e-27`, **SIG**) |
+| **ECAF 1:1 Adult–Child** (`6,000` pairs) | 10-Fold Acc (TAR@1%) | **94.80% ± 1.46%** (**88.63%**) | 93.03% ± 1.52% (82.77%) | **`+1.77%`** (`p=1.77e-16`, **SIG**) |
+| **ECAF 1:1 Child–Child** (`2,000` pairs) | 10-Fold Acc (TAR@1%) | **94.85% ± 1.57%** (**89.30%**) | 93.80% ± 1.90% (87.70%) | **`+1.05%`** (`p=0.00010`, **SIG**) |
 
-*(In standalone Colab benchmarks, `fromscratchv2` IR-SE-50 also achieved **95.81%** AgeDB-30, **95.08%** CALFW, **91.96%** LAG, **97.57%** YLFW, and **90.93%** FG-NET R1 / **98.16%** T10 with `1.000000` ONNX parity.)*
+*(Compare published paper baselines: MTLFace TPAMI 2023 FG-NET LOO **95.00%**, ECAF 1:1 Adult–Child **93.73%**, Child–Child **92.15%**; Deb et al. FG-NET LOO **95.91%**. In standalone Colab benchmarks, `fromscratchv2` IR-SE-50 achieved **95.81%** AgeDB-30, **95.08%** CALFW, **91.96%** LAG, **97.57%** YLFW, and **90.93%** FG-NET R1 / **98.16%** T10 with `1.000000` ONNX parity.)*
+
+### 4. Large-$N$ Scaling ($1\text{K} \to 25\text{K}$), TinyFace 1:N & `genderage` Audit (`Arc face/scale_eval.py`, 2026-12-03)
+Expands the `2,832`-ID Two-Case gallery with `UTKFace` single-photo distractors (`D:\GRAD\Assets\UTKFace\`) and evaluates `TinyFace` (`D:\GRAD\Assets\TinyFace\`, ~20×16 px) using `W3B_3_ant_plus_child_ft_Phase3_25K` + zero-copy coarse-to-fine FAISS shortlisting (`n_active > 3000`, `0` parity mismatches):
+
+| Gallery $N$ (`Photos`) | `Long Child -> Adult` (`6,489`) R1 / T10 / T50 | `Long Adult -> Adult` (`2,192`) R1 / T10 | `calfw_200` Stranger `STRONG` FP | `UTKFace` Non-Dup (`<0.55`) `STRONG` FP | Median CPU Latency |
+|---:|---|---|---|---|---|
+| `1,000` (`4,451`) | **78.86%** / **88.64%** / **92.41%** | **94.87%** / **95.89%** | **0.00%** | **1.61%** (`0–12y` 3.21%) | `5.77` ms |
+| `2,832` (`12,588`) | **75.57%** / **86.62%** / **90.88%** | **94.66%** / **95.26%** | **1.00%** | **0.56%** (`0–12y` 0.20%) | `10.88` ms |
+| `5,000` (`14,756`) | **67.79%** / **85.58%** / **89.97%** | **93.75%** / **95.16%** | **1.50%** | **1.15%** (`0–12y` 2.39%) | `10.04` ms |
+| `10,000` (`19,756`) | **59.10%** / **83.43%** / **88.55%** | **92.02%** / **95.03%** | **3.00%** | **0.78%** (`0–12y` 2.23%) | `11.02` ms |
+| `25,000` (`34,756`) | **46.54%** / **79.46%** / **86.44%** | **88.82%** / **94.89%** | **4.00%** (`0.00%` `<0.55`) | **0.51%** (`0–12y` **1.27%**, adults **0.00–0.63%**) | **`14.93` ms** |
+
+* **TinyFace 1:N (`3,728` probes vs `155,997` gallery IDs, tiny-crop fallback)**: `aimids_crossage` **69.37%** raw R1 (**68.88%** v3 R1 / **72.51%** T10) vs `antelopev2` **67.36%** R1 (`+2.01%`). *(Strict SCRFD-detected subset `53,997` gallery IDs: **67.89%** raw / **67.49%** v3 vs `antelopev2` **66.41%**).*
+* **`genderage.onnx` UTKFace Audit (`23,696` faces)**: Overall Age MAE **10.33y**, Gender Accuracy **85.63%** (`0–9y` MAE **16.20y** / gender **59.50%**; `20–69y` MAE **7.56–10.07y** / gender **91.53%–93.50%**).
+* **FPIR Fix (`W3B_3_ant_plus_child_ft_Phase3_25K` vs baseline diagnosis in `fpir_diagnosis.json`)**: `30.10%` (`602/2,000`) of raw UTKFace stranger probes have an unlabeled same-person duplicate (`cos >= 0.55`) in UTKFace distractors (leaving `29.70%` unfiltered UTK FPIR at 25K); similarly, all `8` raw `calfw_200` hits at 25K are cross-dataset celebrity overlaps (`>=0.60` cos, `0.00%` on `<0.55` clean pairs). After tightening `ChildDetector(l2_reg=0.002)` + `compute_px(probe_adult_tau=0.75, probe_adult_power=1.5)` and widening `OpenSetCalibrator` `n_grid` to `25,050` (`700` disjoint non-mate probes, `547` dup pairs masked), clean `<0.55` `STRONG` FPIR at `N=25K` dropped from **`19.75% -> 1.27%`** on `0–12y` children and **`6.37% -> 0.51%`** overall, while coarse-to-fine shortlisting sped up 25K CPU search **`57.56 -> 14.93 ms/q`** (`3.86x`).
 
 ---
 
@@ -141,26 +159,33 @@ Full official protocols (no `--limit`, strict out-of-fold 1:1 thresholds, `CACD`
 ```powershell
 $env:OMP_NUM_THREADS="1"; $env:MKL_NUM_THREADS="1"
 
-# 1. Calibration v2/v3 unit & integration tests (11/11, offline)
+# 1. Calibration v2/v3 unit & integration tests (12/12, offline)
 python "Arc face\test_calibration.py"
 
-# 2. Strict evaluation guard & metric tests (12/12, offline)
+# 2. Strict evaluation guard, paper-protocol & metric tests (16/16, offline)
 python "Arc face\test_strict_eval.py"
 
-# 3. Full-pipeline evaluation unit tests (7/7, offline)
+# 3. Large-N scaling & TinyFace evaluation unit tests (8/8, offline)
+python "Arc face\test_scale_eval.py"
+
+# 4. Full-pipeline evaluation unit tests (7/7, offline)
 python "Arc face\test_full_pipeline_eval.py"
 
-# 4. End-to-end FastAPI integration suite (71/71; requires local private test fixtures)
+# 5. End-to-end FastAPI integration suite (80/80; requires local private test fixtures)
 python test_api_endpoints.py
 
-# 5. Full 3-engine calibrated GPU pipeline benchmark (requires local datasets)
+# 6. Full 3-engine calibrated GPU pipeline benchmark (requires local datasets)
 python full_pipeline_eval.py --engines aimids_crossage,antelopev2,fromscratchv2
 
-# 6. Rebuild v3 cross-age or v2 calibration bundles
+# 7. Strict paper protocols (FG-NET LOO, ECAF 1:1) & 25K scaling / TinyFace benchmarks
+python "Arc face\strict_eval.py" --include-paper-protocols
+python "Arc face\scale_eval.py" --batch-size 32
+
+# 8. Rebuild v3 cross-age or v2 calibration bundles
 python "Arc face\build_v3_crossage_bundle.py"
 python "Arc face\calibrate_thresholds.py" --cohort-source lag --skip-ab
 
-# 7. Standalone Egyptian ID + live webcam verification
+# 9. Standalone Egyptian ID + live webcam verification
 python "OCR_Egyptian_ID-main\id_verify.py" ID.jpg
 ```
 
@@ -177,7 +202,7 @@ AI-MIDS/
 ├── demo_setup.py                      # Builds/resumes demo SQLite gallery & held-back probes
 ├── demo_eval.py                       # Evaluates held-back demo probes against running API
 ├── full_pipeline_eval.py              # Unified 3-engine, 5-dataset calibrated pipeline evaluator
-├── test_api_endpoints.py              # Full FastAPI integration test suite (71 checks)
+├── test_api_endpoints.py              # Full FastAPI integration test suite (80 checks)
 ├── uploads/                           # Runtime uploaded photos & temporary group previews
 ├── Arc face/
 │   ├── face_engine.py                 # buffalo_l engine + Windows CUDA DLL registration
@@ -190,13 +215,15 @@ AI-MIDS/
 │   ├── calibrate_thresholds.py        # Offline v2 calibration bundle fitter
 │   ├── photo_quality.py               # Photo quality gatekeeper & multi-face preview drawer
 │   ├── bench_datasets.py              # Dataset loaders, NFKD/alias dedup & leakage filters
-│   ├── strict_eval.py                 # Strict full-protocol 1:1 & 1:N evaluator
+│   ├── strict_eval.py                 # Strict full-protocol + FG-NET LOO & ECAF 1:1 evaluator
+│   ├── scale_eval.py                  # 1K->25K gallery scaling, UTKFace FPIR, genderage & TinyFace evaluator
 │   ├── evaluate.py                    # Legacy single-dataset evaluation CLI
-│   ├── test_calibration.py            # Calibration v2/v3 unit tests (11 checks)
-│   ├── test_strict_eval.py            # Strict evaluator unit tests (12 checks)
+│   ├── test_calibration.py            # Calibration v2/v3 unit tests (12 checks)
+│   ├── test_strict_eval.py            # Strict evaluator unit tests (16 checks)
+│   ├── test_scale_eval.py             # Scale evaluator unit tests (8 checks)
 │   ├── test_full_pipeline_eval.py     # Full-pipeline unit tests (7 checks)
 │   ├── pretrained/                    # v2/v3 calib_*.npz/.json bundles (+ place custom .onnx here)
-│   ├── bench_results/                 # Strict & full-pipeline JSON/CSV benchmark reports
+│   ├── bench_results/                 # Strict, scaling (`scale/`), & full-pipeline JSON/CSV benchmark reports
 │   └── archive/                       # Superseded historical scripts
 └── OCR_Egyptian_ID-main/
     ├── utils.py                       # 3-stage YOLO Egyptian ID reader & 14-digit validator
